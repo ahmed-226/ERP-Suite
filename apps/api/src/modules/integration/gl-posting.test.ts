@@ -224,11 +224,15 @@ describe('inventory → GL integration', () => {
     const report = await request(app)
       .get('/api/v1/reports/inventory-valuation')
       .set('authorization', `Bearer ${admin}`);
-    const row = report.body.rows.find(
+    const rows = report.body.rows.filter(
       (r: { productId: string }) => r.productId === reconProductId,
     );
-    expect(row).toMatchObject({ quantityOnHand: 6, averageCost: 10, value: 60 });
-    expect(inventoryAfter - inventoryBefore).toBeCloseTo(row.value, 4);
+    expect(rows.length).toBe(2); // main + secondary after transfer
+    expect(rows.every((r: { averageCost: number }) => r.averageCost === 10)).toBe(true);
+    expect(rows.reduce((sum: number, r: { quantityOnHand: number }) => sum + r.quantityOnHand, 0)).toBe(6);
+    const productValue = rows.reduce((sum: number, r: { value: number }) => sum + r.value, 0);
+    expect(productValue).toBeCloseTo(60, 4);
+    expect(inventoryAfter - inventoryBefore).toBeCloseTo(productValue, 4);
   });
 
   it('posts nothing for zero-value movements and documents that behaviour', async () => {

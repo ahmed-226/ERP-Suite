@@ -343,3 +343,312 @@ describe('stock concurrency', () => {
     expect(await onHandFor(product, secondWarehouseId)).toBe(50);
   });
 });
+
+// ------------------------------------------------------- issue #3: P1.6–P1.8
+
+interface StockRow {
+  quantityOnHand: number;
+  quantityReserved: number;
+  quantityQuarantined: number;
+  quantityAvailable: number;
+}
+
+async function stockRowFor(product: string, warehouse: string): Promise<StockRow> {
+  const stock = await request(app)
+    .get('/api/v1/inventory/stock')
+    .query({ productId: product })
+    .set(auth(store));
+  return stock.body.find((s: { warehouseId: string }) => s.warehouseId === warehouse);
+}
+
+async function createOpsProduct(label: string): Promise<string> {
+  const sku = `TEST-OPS-${label}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+  const res = await request(app)
+    .post('/api/v1/products')
+    .set(auth(admin))
+    .send({ sku, name: `Ops ${label}` });
+  expect(res.status).toBe(201);
+  return res.body.productId as string;
+}
+
+function receiptFor(product: string, quantity: number, unitCost: number, extra: object = {}) {
+  return request(app)
+    .post('/api/v1/inventory/receipts')
+    .set(auth(store))
+    .send({ productId: product, warehouseId, quantity, unitCost, ...extra });
+}
+
+describe('reservations / available-to-promise (P1.6)', () => {
+  it('reserves available stock, fulfils through the reservation, and releases the rest', async () => {
+    const product = await createOpsProduct('RESERVE');
+    expect((await receiptFor(product, 20, 10)).status).toBe(201);
+
+    const reserved = await request(app)
+      .post('/api/v1/inventory/reservations')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, quantity: 6 });
+    expect(reserved.status).toBe(201);
+    expect(reserved.body.status).toBe('ACTIVE');
+    expect(reserved.body.remainingQuantity).toBe(6);
+    expect(await stockRowFor(product, warehouseId)).toMatchObject({
+      quantityOnHand: 20,
+      quantityReserved: 6,
+      quantityAvailable: 14,
+    });
+
+    // Reserved units are not freely issuable, and cannot be over-reserved.
+    const plain = await request(app)
+      .post('/api/v1/inventory/issues')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, quantity: 15 });
+    expect(plain.status).toBe(422);
+    expect(plain.body.error.code).toBe('INSUFFICIENT_STOCK');
+    const over = await request(app)
+      .post('/api/v1/inventory/reservations')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, quantity: 15 });
+    expect(over.status).toBe(422);
+    expect(over.body.error.code).toBe('INSUFFICIENT_STOCK');
+
+    // Fulfilling issues from the reserved pool; exceeding the remainder is rejected.
+    const fulfil = await request(app)
+      .post('/api/v1/inventory/issues')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, quantity: 4, reservationId: reserved.body.reservationId });
+    expect(fulfil.status).toBe(201);
+    expect(await stockRowFor(product, warehouseId)).toMatchObject({
+      quantityOnHand: 16,
+      quantityReserved: 2,
+      quantityAvailable: 14,
+    });
+    const tooMuch = await request(app)
+      .post('/api/v1/inventory/issues')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, quantity: 3, reservationId: reserved.body.reservationId });
+    expect(tooMuch.status).toBe(422);
+    expect(tooMuch.body.error.code).toBe('RESERVATION_EXCEEDED');
+
+    // Releasing returns the unfulfilled remainder to the available pool.
+    const released = await request(app)
+      .post(`/api/v1/inventory/reservations/${reserved.body.reservationId}/release`)
+      .set(auth(store))
+      .send({});
+    expect(released.status).toBe(200);
+    expect(released.body.status).toBe('RELEASED');
+    expect((await stockRowFor(product, warehouseId)).quantityAvailable).toBe(16);
+
+    const afterRelease = await request(app)
+      .post('/api/v1/inventory/issues')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, quantity: 1, reservationId: reserved.body.reservationId });
+    expect(afterRelease.status).toBe(409);
+    expect(afterRelease.body.error.code).toBe('RESERVATION_NOT_ACTIVE');
+  });
+});
+
+describe('returns and quarantine (P1.7)', () => {
+  it('posts customer returns against the original issue with COGS reversal', async () => {
+    const product = await createOpsProduct('CUSTRET');
+    const receipt = await receiptFor(product, 20, 10);
+    const issue = await request(app)
+      .post('/api/v1/inventory/issues')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, quantity: 8 });
+    expect(issue.status).toBe(201);
+    expect(await onHandFor(product, warehouseId)).toBe(12);
+
+    const tb = async () =>
+      (await request(app).get('/api/v1/reports/trial-balance').query({ from: '2000-01-01', to: '2100-01-01' }).set(auth(admin))).body;
+    const before = await tb();
+    const cogs = (rows: { accountCode: string; net: number }[]) =>
+      rows.find((r) => r.accountCode === '5000')?.net ?? 0;
+    const inv = (rows: { accountCode: string; net: number }[]) =>
+      rows.find((r) => r.accountCode === '1200')?.net ?? 0;
+
+    const ret = await request(app)
+      .post('/api/v1/inventory/returns')
+      .set(auth(store))
+      .send({ kind: 'CUSTOMER', originalTransactionId: issue.body.transactionId, quantity: 3 });
+    expect(ret.status).toBe(201);
+    expect(ret.body.kind).toBe('CUSTOMER');
+    expect(ret.body.disposition).toBe('GOOD');
+    expect(ret.body.unitCost).toBe(10);
+    expect(ret.body.originalTransactionId).toBe(issue.body.transactionId);
+    expect(ret.body.transactionId).toBeTruthy();
+    expect(ret.body.journalEntryId).toBeTruthy();
+    expect(await onHandFor(product, warehouseId)).toBe(15);
+
+    const after = await tb();
+    expect(inv(after) - inv(before)).toBeCloseTo(30, 4);
+    expect(cogs(after) - cogs(before)).toBeCloseTo(-30, 4);
+
+    // The remaining returnable quantity on the original issue is now 5.
+    const tooMuch = await request(app)
+      .post('/api/v1/inventory/returns')
+      .set(auth(store))
+      .send({ kind: 'CUSTOMER', originalTransactionId: issue.body.transactionId, quantity: 6 });
+    expect(tooMuch.status).toBe(422);
+    expect(tooMuch.body.error.code).toBe('RETURN_QUANTITY_EXCEEDED');
+
+    // A customer return must reference a sales issue, not a receipt.
+    const wrongOrigin = await request(app)
+      .post('/api/v1/inventory/returns')
+      .set(auth(store))
+      .send({ kind: 'CUSTOMER', originalTransactionId: receipt.body.transactionId, quantity: 1 });
+    expect(wrongOrigin.status).toBe(422);
+    expect(wrongOrigin.body.error.code).toBe('RETURN_ORIGIN_MISMATCH');
+
+    // Supplier return against the receipt debits AP and reduces stock.
+    const supplier = await request(app)
+      .post('/api/v1/inventory/returns')
+      .set(auth(store))
+      .send({ kind: 'SUPPLIER', originalTransactionId: receipt.body.transactionId, quantity: 4 });
+    expect(supplier.status).toBe(201);
+    expect(supplier.body.kind).toBe('SUPPLIER');
+    expect(supplier.body.journalEntryId).toBeTruthy();
+    expect(await onHandFor(product, warehouseId)).toBe(11);
+  });
+
+  it('moves returned/damaged stock through quarantine and writes it off with GL', async () => {
+    const product = await createOpsProduct('QUARANTINE');
+    await receiptFor(product, 10, 10);
+    const issue = await request(app)
+      .post('/api/v1/inventory/issues')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, quantity: 4 });
+    expect(issue.status).toBe(201);
+
+    const quarantinedReturn = await request(app)
+      .post('/api/v1/inventory/returns')
+      .set(auth(store))
+      .send({
+        kind: 'CUSTOMER',
+        originalTransactionId: issue.body.transactionId,
+        quantity: 2,
+        disposition: 'QUARANTINE',
+      });
+    expect(quarantinedReturn.status).toBe(201);
+    expect(await stockRowFor(product, warehouseId)).toMatchObject({
+      quantityOnHand: 8,
+      quantityQuarantined: 2,
+      quantityAvailable: 6,
+    });
+
+    const release = await request(app)
+      .post('/api/v1/inventory/quarantine/release')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, quantity: 2 });
+    expect(release.status).toBe(201);
+    expect(release.body.movementType).toBe('QUARANTINE_RELEASE');
+    expect(release.body.quantity).toBe(0);
+    expect((await stockRowFor(product, warehouseId)).quantityAvailable).toBe(8);
+
+    await request(app)
+      .post('/api/v1/inventory/quarantine')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, quantity: 3 })
+      .expect(201);
+
+    const tb = async () =>
+      (await request(app).get('/api/v1/reports/trial-balance').query({ from: '2000-01-01', to: '2100-01-01' }).set(auth(admin))).body;
+    const opexBefore = tb();
+    const writeOff = await request(app)
+      .post('/api/v1/inventory/quarantine/write-off')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, quantity: 3 });
+    expect(writeOff.status).toBe(201);
+    expect(writeOff.body.movementType).toBe('DAMAGE_WRITE_OFF');
+    expect(writeOff.body.quantity).toBe(-3);
+    expect(await stockRowFor(product, warehouseId)).toMatchObject({
+      quantityOnHand: 5,
+      quantityQuarantined: 0,
+    });
+    const opex = (rows: { accountCode: string; net: number }[]) =>
+      rows.find((r) => r.accountCode === '5100')?.net ?? 0;
+    expect(opex(await tb()) - opex(await opexBefore)).toBeCloseTo(30, 4);
+
+    // Nothing left quarantined: releasing more is rejected.
+    const badRelease = await request(app)
+      .post('/api/v1/inventory/quarantine/release')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, quantity: 1 });
+    expect(badRelease.status).toBe(422);
+    expect(badRelease.body.error.code).toBe('INSUFFICIENT_QUARANTINED_STOCK');
+  });
+});
+
+describe('reorder rules and purchase requisitions (P1.8)', () => {
+  it('suggests a top-up quantity, raises a requisition, and fulfils it on receipt', async () => {
+    const product = await createOpsProduct('REORDER');
+    await receiptFor(product, 10, 5);
+    await request(app)
+      .post('/api/v1/inventory/issues')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, quantity: 4 })
+      .expect(201);
+    expect((await stockRowFor(product, warehouseId)).quantityAvailable).toBe(6);
+
+    const badRule = await request(app)
+      .put('/api/v1/inventory/reorder-rules')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, reorderPoint: 8, targetQuantity: 4 });
+    expect(badRule.status).toBe(400);
+
+    const rule = await request(app)
+      .put('/api/v1/inventory/reorder-rules')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, reorderPoint: 8, targetQuantity: 20, leadTimeDays: 7 });
+    expect(rule.status).toBe(200);
+    expect(rule.body.reorderPoint).toBe(8);
+
+    const suggestions = await request(app)
+      .get('/api/v1/inventory/reorder-suggestions')
+      .query({ warehouseId })
+      .set(auth(store));
+    expect(suggestions.status).toBe(200);
+    const suggestion = suggestions.body.find((s: { productId: string }) => s.productId === product);
+    expect(suggestion).toMatchObject({
+      quantityAvailable: 6,
+      reorderPoint: 8,
+      suggestedQuantity: 14,
+      estimatedCost: 70,
+    });
+
+    const requisition = await request(app)
+      .post('/api/v1/inventory/purchase-requisitions')
+      .set(auth(store))
+      .send({
+        productId: product,
+        warehouseId,
+        quantity: suggestion.suggestedQuantity,
+        source: 'REORDER_SUGGESTION',
+      });
+    expect(requisition.status).toBe(201);
+    expect(requisition.body.status).toBe('OPEN');
+
+    expect((await receiptFor(product, 14, 5, { referenceId: requisition.body.requisitionId })).status).toBe(201);
+    const list = await request(app)
+      .get('/api/v1/inventory/purchase-requisitions')
+      .set(auth(store));
+    const saved = list.body.find((r: { requisitionId: string }) => r.requisitionId === requisition.body.requisitionId);
+    expect(saved).toMatchObject({ status: 'FULFILLED', quantityReceived: 14 });
+    expect(await onHandFor(product, warehouseId)).toBe(20);
+
+    const cancellable = await request(app)
+      .post('/api/v1/inventory/purchase-requisitions')
+      .set(auth(store))
+      .send({ productId: product, warehouseId, quantity: 5 });
+    const cancelled = await request(app)
+      .post(`/api/v1/inventory/purchase-requisitions/${cancellable.body.requisitionId}/cancel`)
+      .set(auth(store))
+      .send({});
+    expect(cancelled.status).toBe(200);
+    expect(cancelled.body.status).toBe('CANCELLED');
+    const recancel = await request(app)
+      .post(`/api/v1/inventory/purchase-requisitions/${cancellable.body.requisitionId}/cancel`)
+      .set(auth(store))
+      .send({});
+    expect(recancel.status).toBe(409);
+    expect(recancel.body.error.code).toBe('REQUISITION_NOT_OPEN');
+  });
+});

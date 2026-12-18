@@ -16,7 +16,13 @@ export async function postInventoryJournal(
     companyId: string;
     userId: string;
     entryDate: Date;
-    referenceType: 'INVENTORY_RECEIPT' | 'SALES_ISSUE' | 'ADJUSTMENT';
+    referenceType:
+      | 'INVENTORY_RECEIPT'
+      | 'SALES_ISSUE'
+      | 'ADJUSTMENT'
+      | 'CUSTOMER_RETURN'
+      | 'SUPPLIER_RETURN'
+      | 'DAMAGE_WRITE_OFF';
     referenceId: string;
     debitAccountId: string;
     creditAccountId: string;
@@ -29,7 +35,13 @@ export async function postInventoryJournal(
       ? 'Goods receipt'
       : args.referenceType === 'SALES_ISSUE'
         ? 'Cost of goods sold'
-        : 'Stock adjustment';
+        : args.referenceType === 'CUSTOMER_RETURN'
+          ? 'Customer return (COGS reversal)'
+          : args.referenceType === 'SUPPLIER_RETURN'
+            ? 'Supplier return'
+            : args.referenceType === 'DAMAGE_WRITE_OFF'
+              ? 'Damaged stock write-off'
+              : 'Stock adjustment';
   const entry = await tx.journalEntry.create({
     data: {
       companyId: args.companyId,

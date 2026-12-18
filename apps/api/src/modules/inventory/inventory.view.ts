@@ -19,7 +19,17 @@ export type FullMovementRow = MovementModel & {
   createdByUser: { fullName: string };
 };
 
+/** Freely issuable pool: on hand minus reserved minus quarantined. */
+export function availableQuantity(s: {
+  quantityOnHand: number;
+  quantityReserved: number;
+  quantityQuarantined: number;
+}): number {
+  return s.quantityOnHand - s.quantityReserved - s.quantityQuarantined;
+}
+
 export function serializeStock(s: FullStockRow): InventoryStock {
+  const quantityAvailable = availableQuantity(s);
   return {
     stockId: s.stockId,
     productId: s.productId,
@@ -30,8 +40,10 @@ export function serializeStock(s: FullStockRow): InventoryStock {
     warehouseName: s.warehouse.name,
     quantityOnHand: s.quantityOnHand,
     quantityReserved: s.quantityReserved,
+    quantityQuarantined: s.quantityQuarantined,
+    quantityAvailable,
     reorderThreshold: s.product.reorderThreshold,
-    isLowStock: s.quantityOnHand <= s.product.reorderThreshold,
+    isLowStock: quantityAvailable <= s.product.reorderThreshold,
     updatedAt: s.updatedAt.toISOString(),
   };
 }
@@ -66,8 +78,12 @@ export const movementInclude = {
 } as const;
 
 export class ApiInsufficientStock extends ApiError {
-  constructor(onHand: number, requested: number) {
-    super(422, 'INSUFFICIENT_STOCK', `Insufficient stock: ${requested} requested, ${onHand} on hand`);
+  constructor(available: number, requested: number) {
+    super(
+      422,
+      'INSUFFICIENT_STOCK',
+      `Insufficient available stock: ${requested} requested, ${available} available`,
+    );
   }
 }
 
@@ -103,17 +119,29 @@ export async function lockProductCosting(tx: PrismaTx, productId: string): Promi
     FOR UPDATE`;
 }
 
+export interface StockDelta {
+  warehouseId: string;
+  quantityDelta: number;
+  /** Reservation allocations in/out (kept in lockstep with reservation rows). */
+  reservedDelta?: number;
+  /** Quarantine bucket in/out (damage inspection, release, write-off). */
+  quarantinedDelta?: number;
+}
+
 /**
  * Applies stock deltas, creating missing stock rows on first movement. Every
  * delta is validated before any row is written. Deltas may be negative;
- * negative results are rejected (also guarded by a DB CHECK).
+ * negative results are rejected (also guarded by DB CHECKs). The bucket
+ * invariant `reserved + quarantined <= onHand` is enforced here, which is
+ * what limits plain issues/transfers/adjustments to *available* stock while
+ * reservation fulfilments (paired reserved deltas) pass through.
  */
 export async function applyStockDeltas(
   tx: PrismaTx,
   args: {
     companyId: string;
     productId: string;
-    deltas: ReadonlyArray<{ warehouseId: string; quantityDelta: number }>;
+    deltas: ReadonlyArray<StockDelta>;
   },
 ): Promise<void> {
   await lockStockBuckets(
@@ -126,14 +154,38 @@ export async function applyStockDeltas(
     const existing = await tx.inventoryStock.findFirst({
       where: { productId: args.productId, warehouseId: delta.warehouseId },
     });
-    const next = (existing?.quantityOnHand ?? 0) + delta.quantityDelta;
-    if (next < 0) {
-      throw new ApiInsufficientStock(existing?.quantityOnHand ?? 0, Math.abs(delta.quantityDelta));
+    const current = existing ?? { quantityOnHand: 0, quantityReserved: 0, quantityQuarantined: 0 };
+    const nextOnHand = current.quantityOnHand + delta.quantityDelta;
+    const nextReserved = current.quantityReserved + (delta.reservedDelta ?? 0);
+    const nextQuarantined = current.quantityQuarantined + (delta.quarantinedDelta ?? 0);
+    if (nextReserved < 0) {
+      throw new ApiError(422, 'INSUFFICIENT_RESERVED_STOCK', 'Reservation release exceeds reserved stock');
+    }
+    if (nextQuarantined < 0) {
+      throw new ApiError(
+        422,
+        'INSUFFICIENT_QUARANTINED_STOCK',
+        'Quarantined quantity cannot go below zero',
+      );
+    }
+    if (nextOnHand < 0) {
+      throw new ApiInsufficientStock(availableQuantity(current), Math.abs(delta.quantityDelta));
+    }
+    if (nextReserved + nextQuarantined > nextOnHand) {
+      const requested =
+        Math.abs(delta.quantityDelta) ||
+        Math.abs(delta.reservedDelta ?? 0) ||
+        Math.abs(delta.quarantinedDelta ?? 0);
+      throw new ApiInsufficientStock(availableQuantity(current), requested);
     }
     if (existing) {
       await tx.inventoryStock.update({
         where: { stockId: existing.stockId },
-        data: { quantityOnHand: next },
+        data: {
+          quantityOnHand: nextOnHand,
+          quantityReserved: nextReserved,
+          quantityQuarantined: nextQuarantined,
+        },
       });
     } else {
       await tx.inventoryStock.create({
@@ -141,7 +193,9 @@ export async function applyStockDeltas(
           companyId: args.companyId,
           productId: args.productId,
           warehouseId: delta.warehouseId,
-          quantityOnHand: next,
+          quantityOnHand: nextOnHand,
+          quantityReserved: nextReserved,
+          quantityQuarantined: nextQuarantined,
         },
       });
     }

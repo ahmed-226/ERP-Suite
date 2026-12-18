@@ -15,8 +15,18 @@ const prisma = new PrismaClient({
 });
 
 async function main(): Promise<void> {
-  const { company, roles, users, accounts, warehouses, products, stock, movements, journals } =
-    seed;
+  const {
+    company,
+    roles,
+    users,
+    accounts,
+    warehouses,
+    products,
+    stock,
+    reservations,
+    movements,
+    journals,
+  } = seed;
 
   await prisma.company.upsert({
     where: { companyId: company.companyId },
@@ -149,6 +159,23 @@ async function main(): Promise<void> {
         warehouseId: s.warehouseId,
         quantityOnHand: s.quantityOnHand,
         quantityReserved: s.quantityReserved,
+      },
+    });
+  }
+
+  // Opening allocations behind the seeded quantityReserved aggregates.
+  for (const r of reservations) {
+    await prisma.inventoryReservation.upsert({
+      where: { reservationId: r.reservationId },
+      update: {
+        quantity: r.quantity,
+        fulfilledQuantity: r.fulfilledQuantity,
+        status: r.fulfilledQuantity >= r.quantity ? 'FULFILLED' : 'ACTIVE',
+      },
+      create: {
+        ...r,
+        companyId: company.companyId,
+        status: r.fulfilledQuantity >= r.quantity ? 'FULFILLED' : 'ACTIVE',
       },
     });
   }

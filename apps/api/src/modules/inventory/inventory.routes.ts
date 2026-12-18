@@ -2,14 +2,21 @@ import { Router } from 'express';
 import type { Request } from 'express';
 import {
   adjustmentSchema,
+  createPurchaseRequisitionSchema,
+  createReservationSchema,
+  createReturnSchema,
   createStocktakeSchema,
   issueSchema,
   money,
+  moneyToNumber,
   movementFilterSchema,
+  quarantineSchema,
   receiptSchema,
   signedMovementQuantity,
   stockFilterSchema,
   transferSchema,
+  upsertReorderRuleSchema,
+  type MovementType,
 } from '@erp/shared';
 import { prisma } from '../../db/db';
 import { ApiError, notFound } from '../../lib/errors';
@@ -17,9 +24,11 @@ import { requireAuth, requirePermission } from '../../middleware/auth';
 import { assertPeriodOpen } from '../fiscal/fiscal.service';
 import {
   applyStockDeltas,
+  availableQuantity,
   lockProductCosting,
   movementInclude,
   serializeMovement,
+  serializeStock,
   stockInclude,
   type PrismaTx,
 } from './inventory.view';
@@ -98,21 +107,13 @@ inventoryRouter.get('/stock', requirePermission('inventory:read'), async (req, r
     },
     include: stockInclude,
   });
-  let stock = rows.map((r) => ({ ...r, sku: r.product.sku, productName: r.product.name }));
-  if (filter.lowStock) stock = stock.filter((s) => s.quantityOnHand <= s.product.reorderThreshold);
+  let stock = rows.map(serializeStock);
+  if (filter.lowStock) stock = stock.filter((s) => s.isLowStock);
   if (filter.search) {
     const q = String(filter.search).toLowerCase();
     stock = stock.filter((s) => `${s.sku} ${s.productName}`.toLowerCase().includes(q));
   }
-  res.status(200).json(
-    stock
-      .sort((a, b) => a.sku.localeCompare(b.sku))
-      .map((s) => ({
-        ...s,
-        warehouseCode: s.warehouse.code,
-        warehouseName: s.warehouse.name,
-      })),
-  );
+  res.status(200).json(stock.sort((a, b) => a.sku.localeCompare(b.sku)));
 });
 
 /** GET /inventory/movements?productId=&warehouseId=&movementType=&from=&to= */
@@ -146,7 +147,7 @@ function recordMovement(
     companyId: string;
     productId: string;
     warehouseId: string;
-    movementType: 'GOODS_RECEIPT' | 'SALES_ISSUE' | 'TRANSFER_IN' | 'TRANSFER_OUT' | 'ADJUSTMENT';
+    movementType: MovementType;
     quantity: number;
     unitCost: number;
     referenceId: string | null;
@@ -229,12 +230,35 @@ inventoryRouter.post('/receipts', requirePermission('inventory:write'), async (r
         amount,
       });
     }
+    // Receiving against an OPEN purchase requisition (same product/warehouse)
+    // books the quantity in; reaching the ordered quantity fulfils it.
+    if (input.referenceId) {
+      const requisition = await tx.purchaseRequisition.findFirst({
+        where: {
+          requisitionId: input.referenceId,
+          companyId,
+          productId: input.productId,
+          warehouseId: input.warehouseId,
+          status: 'OPEN',
+        },
+      });
+      if (requisition) {
+        const received = requisition.quantityReceived + input.quantity;
+        await tx.purchaseRequisition.update({
+          where: { requisitionId: requisition.requisitionId },
+          data: {
+            quantityReceived: received,
+            status: received >= requisition.quantity ? 'FULFILLED' : 'OPEN',
+          },
+        });
+      }
+    }
     return serializeMovement(created);
   });
   res.status(result.status).json(result.body);
 });
 
-/** POST /inventory/issues — stock out; fails on insufficient stock. */
+/** POST /inventory/issues — stock out; fails on insufficient available stock. */
 inventoryRouter.post('/issues', requirePermission('inventory:write'), async (req, res) => {
   const input = issueSchema.parse(req.body);
   const companyId = req.user!.companyId;
@@ -248,10 +272,47 @@ inventoryRouter.post('/issues', requirePermission('inventory:write'), async (req
       select: { averageCost: true },
     });
     const unitCost = Number(product.averageCost);
+
+    // Fulfilling a reservation issues from its reserved pool: on-hand and the
+    // reserved aggregate drop together, and the reservation tracks progress.
+    let reservation: { reservationId: string; quantity: number; fulfilledQuantity: number } | null =
+      null;
+    if (input.reservationId) {
+      const found = await tx.inventoryReservation.findFirst({
+        where: { reservationId: input.reservationId, companyId },
+      });
+      if (!found) throw notFound('Reservation');
+      if (found.productId !== input.productId || found.warehouseId !== input.warehouseId) {
+        throw new ApiError(
+          422,
+          'RESERVATION_MISMATCH',
+          'Reservation does not match the issue product/warehouse',
+        );
+      }
+      if (found.status !== 'ACTIVE') {
+        throw new ApiError(409, 'RESERVATION_NOT_ACTIVE', 'Reservation is no longer active');
+      }
+      const remaining = found.quantity - found.fulfilledQuantity;
+      if (input.quantity > remaining) {
+        throw new ApiError(
+          422,
+          'RESERVATION_EXCEEDED',
+          `Issue of ${input.quantity} exceeds the ${remaining} units left on this reservation`,
+        );
+      }
+      reservation = found;
+    }
+
     await applyStockDeltas(tx, {
       companyId,
       productId: input.productId,
-      deltas: [{ warehouseId: input.warehouseId, quantityDelta: -input.quantity }],
+      deltas: [
+        {
+          warehouseId: input.warehouseId,
+          quantityDelta: -input.quantity,
+          reservedDelta: reservation ? -input.quantity : undefined,
+        },
+      ],
     });
     const created = await recordMovement(tx, {
       companyId,
@@ -276,6 +337,16 @@ inventoryRouter.post('/issues', requirePermission('inventory:write'), async (req
         debitAccountId: accounts.costOfGoodsSold,
         creditAccountId: accounts.inventory,
         amount,
+      });
+    }
+    if (reservation) {
+      const fulfilled = reservation.fulfilledQuantity + input.quantity;
+      await tx.inventoryReservation.update({
+        where: { reservationId: reservation.reservationId },
+        data: {
+          fulfilledQuantity: fulfilled,
+          status: fulfilled >= reservation.quantity ? 'FULFILLED' : 'ACTIVE',
+        },
       });
     }
     return serializeMovement(created);
@@ -382,6 +453,682 @@ inventoryRouter.post('/adjustments', requirePermission('inventory:write'), async
   res.status(result.status).json(result.body);
 });
 
+// ------------------------------------------------------------- reservations
+
+const reservationInclude = {
+  product: { select: { sku: true, name: true } },
+  warehouse: { select: { code: true, name: true } },
+  creator: { select: { fullName: true } },
+} as const;
+
+function serializeReservation(r: {
+  reservationId: string;
+  productId: string;
+  warehouseId: string;
+  quantity: number;
+  fulfilledQuantity: number;
+  status: 'ACTIVE' | 'FULFILLED' | 'RELEASED';
+  referenceId: string | null;
+  createdBy: string;
+  createdAt: Date;
+  product: { sku: string; name: string };
+  warehouse: { code: string; name: string };
+  creator: { fullName: string };
+}) {
+  return {
+    reservationId: r.reservationId,
+    productId: r.productId,
+    warehouseId: r.warehouseId,
+    sku: r.product.sku,
+    productName: r.product.name,
+    warehouseCode: r.warehouse.code,
+    warehouseName: r.warehouse.name,
+    quantity: r.quantity,
+    fulfilledQuantity: r.fulfilledQuantity,
+    remainingQuantity: r.quantity - r.fulfilledQuantity,
+    status: r.status,
+    referenceId: r.referenceId,
+    createdBy: r.createdBy,
+    createdByName: r.creator.fullName,
+    createdAt: r.createdAt.toISOString(),
+  };
+}
+
+/** GET /inventory/reservations?status=&productId=&warehouseId= */
+inventoryRouter.get('/reservations', requirePermission('inventory:read'), async (req, res) => {
+  const companyId = req.user!.companyId;
+  const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+  const productId = typeof req.query.productId === 'string' ? req.query.productId : undefined;
+  const warehouseId = typeof req.query.warehouseId === 'string' ? req.query.warehouseId : undefined;
+  const rows = await prisma.inventoryReservation.findMany({
+    where: {
+      companyId,
+      ...(status === 'ACTIVE' || status === 'FULFILLED' || status === 'RELEASED' ? { status } : {}),
+      ...(productId ? { productId } : {}),
+      ...(warehouseId ? { warehouseId } : {}),
+    },
+    include: reservationInclude,
+    orderBy: { createdAt: 'desc' },
+  });
+  res.status(200).json(rows.map(serializeReservation));
+});
+
+/** GET /inventory/reservations/:reservationId */
+inventoryRouter.get('/reservations/:reservationId', requirePermission('inventory:read'), async (req, res) => {
+  const row = await prisma.inventoryReservation.findFirst({
+    where: { reservationId: req.params.reservationId as string, companyId: req.user!.companyId },
+    include: reservationInclude,
+  });
+  if (!row) throw notFound('Reservation');
+  res.status(200).json(serializeReservation(row));
+});
+
+/** POST /inventory/reservations — allocate available stock to a fulfilment promise. */
+inventoryRouter.post('/reservations', requirePermission('inventory:write'), async (req, res) => {
+  const input = createReservationSchema.parse(req.body);
+  const companyId = req.user!.companyId;
+  await assertProductInCompany(companyId, input.productId);
+  await assertWarehouseInCompany(companyId, input.warehouseId);
+
+  const result = await withInventoryIdempotency(req, 'reservation', async (tx) => {
+    await applyStockDeltas(tx, {
+      companyId,
+      productId: input.productId,
+      deltas: [{ warehouseId: input.warehouseId, quantityDelta: 0, reservedDelta: input.quantity }],
+    });
+    const created = await tx.inventoryReservation.create({
+      data: {
+        companyId,
+        productId: input.productId,
+        warehouseId: input.warehouseId,
+        quantity: input.quantity,
+        referenceId: input.referenceId ?? null,
+        createdBy: req.user!.userId,
+      },
+      include: reservationInclude,
+    });
+    return serializeReservation(created);
+  });
+  res.status(result.status).json(result.body);
+});
+
+/** POST /inventory/reservations/:reservationId/release — cancel the unfulfilled remainder. */
+inventoryRouter.post(
+  '/reservations/:reservationId/release',
+  requirePermission('inventory:write'),
+  async (req, res) => {
+    const companyId = req.user!.companyId;
+    const released = await prisma.$transaction(async (tx) => {
+      const row = await tx.inventoryReservation.findFirst({
+        where: { reservationId: req.params.reservationId as string, companyId },
+      });
+      if (!row) throw notFound('Reservation');
+      if (row.status !== 'ACTIVE') {
+        throw new ApiError(409, 'RESERVATION_NOT_ACTIVE', 'Reservation is no longer active');
+      }
+      const remaining = row.quantity - row.fulfilledQuantity;
+      if (remaining > 0) {
+        await applyStockDeltas(tx, {
+          companyId,
+          productId: row.productId,
+          deltas: [{ warehouseId: row.warehouseId, quantityDelta: 0, reservedDelta: -remaining }],
+        });
+      }
+      await tx.inventoryReservation.update({
+        where: { reservationId: row.reservationId },
+        data: { status: 'RELEASED' },
+      });
+      return tx.inventoryReservation.findUniqueOrThrow({
+        where: { reservationId: row.reservationId },
+        include: reservationInclude,
+      });
+    });
+    res.status(200).json(serializeReservation(released));
+  },
+);
+
+// ------------------------------------------------------------------- returns
+
+const returnInclude = {
+  product: { select: { sku: true, name: true } },
+  warehouse: { select: { code: true, name: true } },
+  creator: { select: { fullName: true } },
+} as const;
+
+function serializeReturn(r: {
+  returnId: string;
+  kind: 'CUSTOMER' | 'SUPPLIER';
+  disposition: 'GOOD' | 'QUARANTINE' | null;
+  originalTransactionId: string;
+  movementId: string | null;
+  journalEntryId: string | null;
+  productId: string;
+  warehouseId: string;
+  quantity: number;
+  unitCost: { toString(): string };
+  createdBy: string;
+  createdAt: Date;
+  product: { sku: string; name: string };
+  warehouse: { code: string; name: string };
+  creator: { fullName: string };
+}) {
+  return {
+    returnId: r.returnId,
+    kind: r.kind,
+    disposition: r.disposition,
+    originalTransactionId: r.originalTransactionId,
+    transactionId: r.movementId,
+    journalEntryId: r.journalEntryId,
+    productId: r.productId,
+    warehouseId: r.warehouseId,
+    sku: r.product.sku,
+    productName: r.product.name,
+    warehouseCode: r.warehouse.code,
+    quantity: r.quantity,
+    unitCost: Number(r.unitCost.toString()),
+    createdBy: r.createdBy,
+    createdByName: r.creator.fullName,
+    createdAt: r.createdAt.toISOString(),
+  };
+}
+
+/** GET /inventory/returns?kind=&productId=&warehouseId= */
+inventoryRouter.get('/returns', requirePermission('inventory:read'), async (req, res) => {
+  const companyId = req.user!.companyId;
+  const kind = req.query.kind === 'CUSTOMER' || req.query.kind === 'SUPPLIER' ? req.query.kind : undefined;
+  const productId = typeof req.query.productId === 'string' ? req.query.productId : undefined;
+  const warehouseId = typeof req.query.warehouseId === 'string' ? req.query.warehouseId : undefined;
+  const rows = await prisma.inventoryReturn.findMany({
+    where: {
+      companyId,
+      ...(kind ? { kind } : {}),
+      ...(productId ? { productId } : {}),
+      ...(warehouseId ? { warehouseId } : {}),
+    },
+    include: returnInclude,
+    orderBy: { createdAt: 'desc' },
+  });
+  res.status(200).json(rows.map(serializeReturn));
+});
+
+/**
+ * POST /inventory/returns — customer return against a SALES_ISSUE (DR Inventory /
+ * CR COGS at the original movement cost), supplier return against a GOODS_RECEIPT
+ * (DR AP / CR Inventory). The returned quantity can never exceed what the original
+ * movement still has unreturned.
+ */
+inventoryRouter.post('/returns', requirePermission('inventory:write'), async (req, res) => {
+  const input = createReturnSchema.parse(req.body);
+  const companyId = req.user!.companyId;
+
+  const result = await withInventoryIdempotency(req, 'return', async (tx) => {
+    await assertPeriodOpen(tx, companyId, new Date().toISOString().slice(0, 10));
+    const original = await tx.inventoryTransaction.findFirst({
+      where: { transactionId: input.originalTransactionId, companyId },
+    });
+    if (!original) throw notFound('Original movement');
+    const expectedType = input.kind === 'CUSTOMER' ? 'SALES_ISSUE' : 'GOODS_RECEIPT';
+    if (original.movementType !== expectedType) {
+      throw new ApiError(
+        422,
+        'RETURN_ORIGIN_MISMATCH',
+        `${input.kind} returns must reference a ${expectedType} movement`,
+      );
+    }
+    const already = await tx.inventoryReturn.aggregate({
+      where: { companyId, originalTransactionId: original.transactionId },
+      _sum: { quantity: true },
+    });
+    const remaining = Math.abs(original.quantity) - (already._sum.quantity ?? 0);
+    if (input.quantity > remaining) {
+      throw new ApiError(
+        422,
+        'RETURN_QUANTITY_EXCEEDED',
+        `Return of ${input.quantity} exceeds the ${remaining} units still returnable on the original movement`,
+      );
+    }
+    const unitCost = Number(original.unitCost);
+    const disposition = input.kind === 'CUSTOMER' ? (input.disposition ?? 'GOOD') : null;
+
+    const created = await tx.inventoryReturn.create({
+      data: {
+        companyId,
+        kind: input.kind,
+        disposition,
+        originalTransactionId: original.transactionId,
+        productId: original.productId,
+        warehouseId: original.warehouseId,
+        quantity: input.quantity,
+        unitCost: original.unitCost,
+        createdBy: req.user!.userId,
+      },
+      include: returnInclude,
+    });
+
+    const isCustomer = input.kind === 'CUSTOMER';
+    await applyStockDeltas(tx, {
+      companyId,
+      productId: original.productId,
+      deltas: [
+        {
+          warehouseId: original.warehouseId,
+          quantityDelta: isCustomer ? input.quantity : -input.quantity,
+          quarantinedDelta: disposition === 'QUARANTINE' ? input.quantity : undefined,
+        },
+      ],
+    });
+    const movementType = isCustomer ? 'CUSTOMER_RETURN' : 'SUPPLIER_RETURN';
+    const movement = await recordMovement(tx, {
+      companyId,
+      productId: original.productId,
+      warehouseId: original.warehouseId,
+      movementType,
+      quantity: signedMovementQuantity(movementType, input.quantity),
+      unitCost,
+      referenceId: created.returnId,
+      userId: req.user!.userId,
+    });
+
+    let journalEntryId: string | null = null;
+    const amount = money(input.quantity).times(unitCost);
+    if (!amount.isZero()) {
+      const accounts = await systemAccountIds(tx, companyId);
+      journalEntryId = await postInventoryJournal(tx, {
+        companyId,
+        userId: req.user!.userId,
+        entryDate: new Date(),
+        referenceType: movementType,
+        referenceId: movement.transactionId,
+        debitAccountId: isCustomer ? accounts.inventory : accounts.accountsPayable,
+        creditAccountId: isCustomer ? accounts.costOfGoodsSold : accounts.inventory,
+        amount,
+      });
+    }
+
+    const updated = await tx.inventoryReturn.update({
+      where: { returnId: created.returnId },
+      data: { movementId: movement.transactionId, journalEntryId },
+      include: returnInclude,
+    });
+    return serializeReturn(updated);
+  });
+  res.status(result.status).json(result.body);
+});
+
+// --------------------------------------------------------------- quarantine
+
+function quarantineMovementHandler(
+  operation: 'quarantine' | 'release' | 'writeOff',
+  delta: { quantityDelta: number; quarantinedDelta: number },
+  movementType: MovementType,
+) {
+  return async (req: Request, res: import('express').Response) => {
+    const input = quarantineSchema.parse(req.body);
+    const companyId = req.user!.companyId;
+    await assertProductInCompany(companyId, input.productId);
+    await assertWarehouseInCompany(companyId, input.warehouseId);
+
+    const result = await withInventoryIdempotency(req, operation, async (tx) => {
+      if (operation === 'writeOff') {
+        await assertPeriodOpen(tx, companyId, new Date().toISOString().slice(0, 10));
+      }
+      const product = await tx.product.findUniqueOrThrow({
+        where: { productId: input.productId },
+        select: { averageCost: true },
+      });
+      const unitCost = Number(product.averageCost);
+      await applyStockDeltas(tx, {
+        companyId,
+        productId: input.productId,
+        deltas: [
+          {
+            warehouseId: input.warehouseId,
+            quantityDelta: delta.quantityDelta * input.quantity,
+            quarantinedDelta: delta.quarantinedDelta * input.quantity,
+          },
+        ],
+      });
+      const created = await recordMovement(tx, {
+        companyId,
+        productId: input.productId,
+        warehouseId: input.warehouseId,
+        movementType,
+        quantity: signedMovementQuantity(movementType, input.quantity),
+        unitCost,
+        referenceId: null,
+        userId: req.user!.userId,
+      });
+      if (operation === 'writeOff') {
+        const amount = money(input.quantity).times(unitCost);
+        if (!amount.isZero()) {
+          const accounts = await systemAccountIds(tx, companyId);
+          await postInventoryJournal(tx, {
+            companyId,
+            userId: req.user!.userId,
+            entryDate: new Date(),
+            referenceType: 'DAMAGE_WRITE_OFF',
+            referenceId: created.transactionId,
+            debitAccountId: accounts.operatingExpenses,
+            creditAccountId: accounts.inventory,
+            amount,
+          });
+        }
+      }
+      return serializeMovement(created);
+    });
+    res.status(result.status).json(result.body);
+  };
+}
+
+inventoryRouter.post(
+  '/quarantine',
+  requirePermission('inventory:write'),
+  quarantineMovementHandler('quarantine', { quantityDelta: 0, quarantinedDelta: 1 }, 'QUARANTINE'),
+);
+inventoryRouter.post(
+  '/quarantine/release',
+  requirePermission('inventory:write'),
+  quarantineMovementHandler('release', { quantityDelta: 0, quarantinedDelta: -1 }, 'QUARANTINE_RELEASE'),
+);
+inventoryRouter.post(
+  '/quarantine/write-off',
+  requirePermission('inventory:write'),
+  quarantineMovementHandler('writeOff', { quantityDelta: -1, quarantinedDelta: -1 }, 'DAMAGE_WRITE_OFF'),
+);
+
+// ------------------------------------------------------ reorder + requisitions
+
+const ruleInclude = {
+  product: { select: { sku: true, name: true } },
+  warehouse: { select: { code: true, name: true } },
+} as const;
+
+function serializeRule(r: {
+  ruleId: string;
+  productId: string;
+  warehouseId: string;
+  reorderPoint: number;
+  targetQuantity: number | null;
+  leadTimeDays: number;
+  product: { sku: string; name: string };
+  warehouse: { code: string; name: string };
+}) {
+  return {
+    ruleId: r.ruleId,
+    productId: r.productId,
+    warehouseId: r.warehouseId,
+    sku: r.product.sku,
+    productName: r.product.name,
+    warehouseCode: r.warehouse.code,
+    warehouseName: r.warehouse.name,
+    reorderPoint: r.reorderPoint,
+    targetQuantity: r.targetQuantity,
+    leadTimeDays: r.leadTimeDays,
+  };
+}
+
+/** GET /inventory/reorder-rules */
+inventoryRouter.get('/reorder-rules', requirePermission('inventory:read'), async (req, res) => {
+  const rows = await prisma.inventoryReorderRule.findMany({
+    where: { companyId: req.user!.companyId },
+    include: ruleInclude,
+    orderBy: { product: { sku: 'asc' } },
+  });
+  res.status(200).json(rows.map(serializeRule));
+});
+
+/** PUT /inventory/reorder-rules — create or replace the rule for a bucket. */
+inventoryRouter.put('/reorder-rules', requirePermission('inventory:write'), async (req, res) => {
+  const input = upsertReorderRuleSchema.parse(req.body);
+  const companyId = req.user!.companyId;
+  await assertProductInCompany(companyId, input.productId);
+  await assertWarehouseInCompany(companyId, input.warehouseId);
+
+  const row = await prisma.inventoryReorderRule.upsert({
+    where: { productId_warehouseId: { productId: input.productId, warehouseId: input.warehouseId } },
+    create: {
+      companyId,
+      productId: input.productId,
+      warehouseId: input.warehouseId,
+      reorderPoint: input.reorderPoint,
+      targetQuantity: input.targetQuantity ?? null,
+      leadTimeDays: input.leadTimeDays ?? 7,
+    },
+    update: {
+      reorderPoint: input.reorderPoint,
+      targetQuantity: input.targetQuantity ?? null,
+      leadTimeDays: input.leadTimeDays ?? 7,
+    },
+    include: ruleInclude,
+  });
+  res.status(200).json(serializeRule(row));
+});
+
+/**
+ * GET /inventory/reorder-suggestions?warehouseId= — buckets whose available
+ * quantity is at/below their reorder point (rule, else product threshold).
+ * Suggested quantity tops up to the rule target when set, otherwise covers
+ * the shortfall plus lead-time demand at the last-30-days issue rate.
+ */
+inventoryRouter.get('/reorder-suggestions', requirePermission('inventory:read'), async (req, res) => {
+  const companyId = req.user!.companyId;
+  const warehouseId = typeof req.query.warehouseId === 'string' ? req.query.warehouseId : undefined;
+  const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+
+  const [stockRows, rules, demand] = await Promise.all([
+    prisma.inventoryStock.findMany({
+      where: { companyId, ...(warehouseId ? { warehouseId } : {}) },
+      include: {
+        product: { select: { sku: true, name: true, reorderThreshold: true, averageCost: true } },
+        warehouse: { select: { code: true, name: true } },
+      },
+    }),
+    prisma.inventoryReorderRule.findMany({
+      where: { companyId, ...(warehouseId ? { warehouseId } : {}) },
+      include: ruleInclude,
+    }),
+    prisma.inventoryTransaction.groupBy({
+      by: ['productId', 'warehouseId'],
+      where: { companyId, movementType: 'SALES_ISSUE', createdAt: { gte: since } },
+      _sum: { quantity: true },
+    }),
+  ]);
+  const demandByKey = new Map(
+    demand.map((d) => [`${d.productId}|${d.warehouseId}`, Math.abs(d._sum.quantity ?? 0)]),
+  );
+  const ruleByKey = new Map(rules.map((r) => [`${r.productId}|${r.warehouseId}`, r]));
+
+  interface Bucket {
+    productId: string;
+    warehouseId: string;
+    sku: string;
+    productName: string;
+    warehouseCode: string;
+    warehouseName: string;
+    quantityOnHand: number;
+    quantityReserved: number;
+    quantityQuarantined: number;
+    reorderThreshold: number;
+    averageCost: { toString(): string };
+  }
+  const buckets = new Map<string, Bucket>();
+  for (const s of stockRows) {
+    buckets.set(`${s.productId}|${s.warehouseId}`, {
+      productId: s.productId,
+      warehouseId: s.warehouseId,
+      sku: s.product.sku,
+      productName: s.product.name,
+      warehouseCode: s.warehouse.code,
+      warehouseName: s.warehouse.name,
+      quantityOnHand: s.quantityOnHand,
+      quantityReserved: s.quantityReserved,
+      quantityQuarantined: s.quantityQuarantined,
+      reorderThreshold: s.product.reorderThreshold,
+      averageCost: s.product.averageCost,
+    });
+  }
+  // Rules for buckets with no stock row yet still generate suggestions.
+  for (const r of rules) {
+    const key = `${r.productId}|${r.warehouseId}`;
+    if (!buckets.has(key)) {
+      const product = await prisma.product.findFirst({
+        where: { productId: r.productId, companyId },
+        select: { reorderThreshold: true, averageCost: true },
+      });
+      buckets.set(key, {
+        productId: r.productId,
+        warehouseId: r.warehouseId,
+        sku: r.product.sku,
+        productName: r.product.name,
+        warehouseCode: r.warehouse.code,
+        warehouseName: r.warehouse.name,
+        quantityOnHand: 0,
+        quantityReserved: 0,
+        quantityQuarantined: 0,
+        reorderThreshold: product?.reorderThreshold ?? 0,
+        averageCost: product?.averageCost ?? { toString: () => '0' },
+      });
+    }
+  }
+
+  const suggestions = [...buckets.values()].flatMap((b) => {
+    const rule = ruleByKey.get(`${b.productId}|${b.warehouseId}`);
+    const reorderPoint = rule?.reorderPoint ?? b.reorderThreshold;
+    const quantityAvailable = availableQuantity(b);
+    if (quantityAvailable > reorderPoint) return [];
+    const leadTimeDays = rule?.leadTimeDays ?? 7;
+    const recentDemandQuantity = demandByKey.get(`${b.productId}|${b.warehouseId}`) ?? 0;
+    const leadDemand = Math.ceil((recentDemandQuantity / 30) * leadTimeDays);
+    const suggested =
+      rule?.targetQuantity != null
+        ? rule.targetQuantity - quantityAvailable
+        : reorderPoint - quantityAvailable + leadDemand;
+    const suggestedQuantity = Math.max(1, suggested);
+    return [
+      {
+        productId: b.productId,
+        warehouseId: b.warehouseId,
+        sku: b.sku,
+        productName: b.productName,
+        warehouseCode: b.warehouseCode,
+        warehouseName: b.warehouseName,
+        quantityOnHand: b.quantityOnHand,
+        quantityReserved: b.quantityReserved,
+        quantityQuarantined: b.quantityQuarantined,
+        quantityAvailable,
+        reorderPoint,
+        targetQuantity: rule?.targetQuantity ?? null,
+        leadTimeDays,
+        recentDemandQuantity,
+        suggestedQuantity,
+        estimatedCost: moneyToNumber(money(suggestedQuantity).times(b.averageCost.toString())),
+      },
+    ];
+  });
+  suggestions.sort((a, b2) => a.sku.localeCompare(b2.sku));
+  res.status(200).json(suggestions);
+});
+
+const requisitionInclude = {
+  product: { select: { sku: true, name: true } },
+  warehouse: { select: { code: true, name: true } },
+  creator: { select: { fullName: true } },
+} as const;
+
+function serializeRequisition(r: {
+  requisitionId: string;
+  productId: string;
+  warehouseId: string;
+  quantity: number;
+  quantityReceived: number;
+  status: 'OPEN' | 'FULFILLED' | 'CANCELLED';
+  source: 'MANUAL' | 'REORDER_SUGGESTION';
+  createdBy: string;
+  createdAt: Date;
+  product: { sku: string; name: string };
+  warehouse: { code: string; name: string };
+  creator: { fullName: string };
+}) {
+  return {
+    requisitionId: r.requisitionId,
+    productId: r.productId,
+    warehouseId: r.warehouseId,
+    sku: r.product.sku,
+    productName: r.product.name,
+    warehouseCode: r.warehouse.code,
+    warehouseName: r.warehouse.name,
+    quantity: r.quantity,
+    quantityReceived: r.quantityReceived,
+    status: r.status,
+    source: r.source,
+    createdBy: r.createdBy,
+    createdByName: r.creator.fullName,
+    createdAt: r.createdAt.toISOString(),
+  };
+}
+
+/** GET /inventory/purchase-requisitions?status= */
+inventoryRouter.get('/purchase-requisitions', requirePermission('inventory:read'), async (req, res) => {
+  const companyId = req.user!.companyId;
+  const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+  const rows = await prisma.purchaseRequisition.findMany({
+    where: {
+      companyId,
+      ...(status === 'OPEN' || status === 'FULFILLED' || status === 'CANCELLED' ? { status } : {}),
+    },
+    include: requisitionInclude,
+    orderBy: { createdAt: 'desc' },
+  });
+  res.status(200).json(rows.map(serializeRequisition));
+});
+
+/** POST /inventory/purchase-requisitions — raise the purchase document. */
+inventoryRouter.post('/purchase-requisitions', requirePermission('inventory:write'), async (req, res) => {
+  const input = createPurchaseRequisitionSchema.parse(req.body);
+  const companyId = req.user!.companyId;
+  await assertProductInCompany(companyId, input.productId);
+  await assertWarehouseInCompany(companyId, input.warehouseId);
+
+  const result = await withInventoryIdempotency(req, 'purchase-requisition', async (tx) => {
+    const created = await tx.purchaseRequisition.create({
+      data: {
+        companyId,
+        productId: input.productId,
+        warehouseId: input.warehouseId,
+        quantity: input.quantity,
+        source: input.source ?? 'MANUAL',
+        createdBy: req.user!.userId,
+      },
+      include: requisitionInclude,
+    });
+    return serializeRequisition(created);
+  });
+  res.status(result.status).json(result.body);
+});
+
+/** POST /inventory/purchase-requisitions/:requisitionId/cancel */
+inventoryRouter.post(
+  '/purchase-requisitions/:requisitionId/cancel',
+  requirePermission('inventory:write'),
+  async (req, res) => {
+    const companyId = req.user!.companyId;
+    const row = await prisma.purchaseRequisition.findFirst({
+      where: { requisitionId: req.params.requisitionId as string, companyId },
+      include: requisitionInclude,
+    });
+    if (!row) throw notFound('Purchase requisition');
+    if (row.status !== 'OPEN') {
+      throw new ApiError(409, 'REQUISITION_NOT_OPEN', 'Only open requisitions can be cancelled');
+    }
+    const updated = await prisma.purchaseRequisition.update({
+      where: { requisitionId: row.requisitionId },
+      data: { status: 'CANCELLED' },
+      include: requisitionInclude,
+    });
+    res.status(200).json(serializeRequisition(updated));
+  },
+);
+
 const stocktakeInclude = {
   warehouse: { select: { code: true, name: true } },
   creator: { select: { fullName: true } },
@@ -453,7 +1200,7 @@ inventoryRouter.get('/stocktakes', requirePermission('inventory:read'), async (r
 /** GET /inventory/stocktakes/:stocktakeId */
 inventoryRouter.get('/stocktakes/:stocktakeId', requirePermission('inventory:read'), async (req, res) => {
   const stocktake = await prisma.stocktake.findFirst({
-    where: { stocktakeId: req.params.stocktakeId, companyId: req.user!.companyId },
+    where: { stocktakeId: req.params.stocktakeId as string, companyId: req.user!.companyId },
     include: stocktakeInclude,
   });
   if (!stocktake) throw notFound('Stocktake');
@@ -514,7 +1261,7 @@ inventoryRouter.post(
   async (req, res) => {
     const companyId = req.user!.companyId;
     const userId = req.user!.userId;
-    const stocktakeId = req.params.stocktakeId;
+    const stocktakeId = req.params.stocktakeId as string;
 
     const applied = await prisma.$transaction(async (tx) => {
       await assertPeriodOpen(tx, companyId, new Date().toISOString().slice(0, 10));

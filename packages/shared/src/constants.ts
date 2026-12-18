@@ -22,11 +22,31 @@ export const MOVEMENT_TYPES = [
   'TRANSFER_IN',
   'TRANSFER_OUT',
   'ADJUSTMENT',
+  'CUSTOMER_RETURN',
+  'SUPPLIER_RETURN',
+  'QUARANTINE',
+  'QUARANTINE_RELEASE',
+  'DAMAGE_WRITE_OFF',
 ] as const;
 export type MovementType = (typeof MOVEMENT_TYPES)[number];
 
 export const STOCKTAKE_STATUSES = ['DRAFT', 'APPLIED', 'CANCELLED'] as const;
 export type StocktakeStatus = (typeof STOCKTAKE_STATUSES)[number];
+
+export const RESERVATION_STATUSES = ['ACTIVE', 'FULFILLED', 'RELEASED'] as const;
+export type ReservationStatus = (typeof RESERVATION_STATUSES)[number];
+
+export const RETURN_KINDS = ['CUSTOMER', 'SUPPLIER'] as const;
+export type ReturnKind = (typeof RETURN_KINDS)[number];
+
+export const RETURN_DISPOSITIONS = ['GOOD', 'QUARANTINE'] as const;
+export type ReturnDisposition = (typeof RETURN_DISPOSITIONS)[number];
+
+export const REQUISITION_STATUSES = ['OPEN', 'FULFILLED', 'CANCELLED'] as const;
+export type RequisitionStatus = (typeof REQUISITION_STATUSES)[number];
+
+export const REQUISITION_SOURCES = ['MANUAL', 'REORDER_SUGGESTION'] as const;
+export type RequisitionSource = (typeof REQUISITION_SOURCES)[number];
 
 /**
  * Movement quantities are signed: positive brings stock in, negative takes it
@@ -38,12 +58,19 @@ export function signedMovementQuantity(movementType: MovementType, quantity: num
   switch (movementType) {
     case 'GOODS_RECEIPT':
     case 'TRANSFER_IN':
+    case 'CUSTOMER_RETURN':
       return Math.abs(quantity);
     case 'SALES_ISSUE':
     case 'TRANSFER_OUT':
+    case 'SUPPLIER_RETURN':
+    case 'DAMAGE_WRITE_OFF':
       return -Math.abs(quantity);
     case 'ADJUSTMENT':
       return quantity;
+    case 'QUARANTINE':
+    case 'QUARANTINE_RELEASE':
+      // Bucket reclassification only: on-hand does not change.
+      return 0;
   }
 }
 

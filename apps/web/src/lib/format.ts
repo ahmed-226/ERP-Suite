@@ -42,4 +42,9 @@ export const MOVEMENT_TYPE_LABELS: Record<MovementType, string> = {
   TRANSFER_IN: 'Transfer In',
   TRANSFER_OUT: 'Transfer Out',
   ADJUSTMENT: 'Adjustment',
+  CUSTOMER_RETURN: 'Customer Return',
+  SUPPLIER_RETURN: 'Supplier Return',
+  QUARANTINE: 'Quarantine',
+  QUARANTINE_RELEASE: 'Quarantine Release',
+  DAMAGE_WRITE_OFF: 'Damage Write-Off',
 };

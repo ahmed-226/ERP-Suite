@@ -50,6 +50,22 @@ export default function StockPage() {
       render: (value: number) => formatQuantity(value),
     },
     {
+      title: 'Quarantined',
+      dataIndex: 'quantityQuarantined',
+      width: 120,
+      align: 'right',
+      render: (value: number) => formatQuantity(value),
+    },
+    {
+      title: 'Available',
+      dataIndex: 'quantityAvailable',
+      width: 110,
+      align: 'right',
+      render: (value: number) => (
+        <Typography.Text strong>{formatQuantity(value)}</Typography.Text>
+      ),
+    },
+    {
       title: 'Reorder at',
       dataIndex: 'reorderThreshold',
       width: 110,
@@ -75,7 +91,7 @@ export default function StockPage() {
     <>
       <PageHeader
         title="Stock Levels"
-        subtitle="Quantity on hand per product and warehouse, with reorder thresholds."
+        subtitle="On hand, reserved and quarantined per product and warehouse; available = on hand − reserved − quarantined."
       />
 
       {isDataError(stockQ.error) ? (

@@ -2,7 +2,12 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { REVERSAL_REFERENCE_TYPE, seed } from '@erp/shared';
 import { MockStore } from './store';
 
-const [cash, , , inventory, accountsPayable, , , cogs, operatingExpenses] = seed.accounts;
+const byCode = (code: string) => seed.accounts.find((a) => a.accountCode === code)!;
+const cash = byCode('1000');
+const inventory = byCode('1200');
+const accountsPayable = byCode('2000');
+const cogs = byCode('5000');
+const operatingExpenses = byCode('5100');
 const mainWarehouse = seed.warehouses[0].warehouseId;
 const secondaryWarehouse = seed.warehouses[1].warehouseId;
 const [mouse, , monitor] = seed.products;
@@ -455,5 +460,259 @@ describe('MockStore stocktakes', () => {
     );
     expect(entry?.status).toBe('POSTED');
     expect(entry?.totalDebit).toBe(15);
+  });
+});
+
+describe('MockStore inventory operations (issue #3)', () => {
+  async function stockedProduct(store: MockStore, sku: string, quantity = 20, unitCost = 10) {
+    const product = await store.createProduct({ sku, name: `Ops ${sku}` });
+    await store.receipt({
+      productId: product.productId,
+      warehouseId: mainWarehouse,
+      quantity,
+      unitCost,
+    });
+    return product;
+  }
+
+  const stockOf = async (store: MockStore, productId: string) =>
+    (await store.listStock({ productId, warehouseId: mainWarehouse }))[0];
+
+  it('reserves available stock, fulfils through the reservation, and releases the rest', async () => {
+    const store = await newStore();
+    const product = await stockedProduct(store, 'OPS-RES-1');
+
+    const reservation = await store.createReservation({
+      productId: product.productId,
+      warehouseId: mainWarehouse,
+      quantity: 6,
+    });
+    expect(reservation.remainingQuantity).toBe(6);
+    expect(await stockOf(store, product.productId)).toMatchObject({
+      quantityReserved: 6,
+      quantityAvailable: 14,
+    });
+
+    await expect(
+      store.issue({ productId: product.productId, warehouseId: mainWarehouse, quantity: 15 }),
+    ).rejects.toMatchObject({ code: 'INSUFFICIENT_STOCK' });
+    await expect(
+      store.createReservation({
+        productId: product.productId,
+        warehouseId: mainWarehouse,
+        quantity: 15,
+      }),
+    ).rejects.toMatchObject({ code: 'INSUFFICIENT_STOCK' });
+
+    await store.issue({
+      productId: product.productId,
+      warehouseId: mainWarehouse,
+      quantity: 4,
+      reservationId: reservation.reservationId,
+    });
+    expect(await stockOf(store, product.productId)).toMatchObject({
+      quantityOnHand: 16,
+      quantityReserved: 2,
+      quantityAvailable: 14,
+    });
+    await expect(
+      store.issue({
+        productId: product.productId,
+        warehouseId: mainWarehouse,
+        quantity: 3,
+        reservationId: reservation.reservationId,
+      }),
+    ).rejects.toMatchObject({ code: 'RESERVATION_EXCEEDED' });
+
+    const released = await store.releaseReservation(reservation.reservationId);
+    expect(released.status).toBe('RELEASED');
+    expect((await stockOf(store, product.productId)).quantityAvailable).toBe(16);
+    await expect(
+      store.issue({
+        productId: product.productId,
+        warehouseId: mainWarehouse,
+        quantity: 1,
+        reservationId: reservation.reservationId,
+      }),
+    ).rejects.toMatchObject({ code: 'RESERVATION_NOT_ACTIVE' });
+  });
+
+  it('posts customer/supplier returns traced to the original movement, with GL', async () => {
+    const store = await newStore();
+    const product = await stockedProduct(store, 'OPS-RET-1');
+    const receipt = (await store.listMovements({ productId: product.productId }))[0];
+    const issue = await store.issue({
+      productId: product.productId,
+      warehouseId: mainWarehouse,
+      quantity: 8,
+    });
+
+    const ret = await store.createReturn({
+      kind: 'CUSTOMER',
+      originalTransactionId: issue.transactionId,
+      quantity: 3,
+    });
+    expect(ret).toMatchObject({
+      kind: 'CUSTOMER',
+      disposition: 'GOOD',
+      unitCost: 10,
+      originalTransactionId: issue.transactionId,
+    });
+    expect(ret.transactionId).toBeTruthy();
+    expect(ret.journalEntryId).toBeTruthy();
+    expect((await stockOf(store, product.productId)).quantityOnHand).toBe(15);
+
+    const entry = await store.getJournal(ret.journalEntryId as string);
+    expect(entry.status).toBe('POSTED');
+    expect(entry.lines.find((l) => l.entryType === 'DEBIT')?.accountId).toBe(inventory.accountId);
+    expect(entry.lines.find((l) => l.entryType === 'CREDIT')?.accountId).toBe(cogs.accountId);
+    expect(entry.totalDebit).toBe(30);
+
+    await expect(
+      store.createReturn({
+        kind: 'CUSTOMER',
+        originalTransactionId: issue.transactionId,
+        quantity: 6,
+      }),
+    ).rejects.toMatchObject({ code: 'RETURN_QUANTITY_EXCEEDED' });
+    await expect(
+      store.createReturn({
+        kind: 'CUSTOMER',
+        originalTransactionId: receipt.transactionId,
+        quantity: 1,
+      }),
+    ).rejects.toMatchObject({ code: 'RETURN_ORIGIN_MISMATCH' });
+
+    const supplier = await store.createReturn({
+      kind: 'SUPPLIER',
+      originalTransactionId: receipt.transactionId,
+      quantity: 4,
+    });
+    expect(supplier.kind).toBe('SUPPLIER');
+    expect((await stockOf(store, product.productId)).quantityOnHand).toBe(11);
+  });
+
+  it('quarantines returned stock, releases it, and writes off damage with GL', async () => {
+    const store = await newStore();
+    const product = await stockedProduct(store, 'OPS-QTN-1', 10);
+    const issue = await store.issue({
+      productId: product.productId,
+      warehouseId: mainWarehouse,
+      quantity: 4,
+    });
+
+    const ret = await store.createReturn({
+      kind: 'CUSTOMER',
+      originalTransactionId: issue.transactionId,
+      quantity: 2,
+      disposition: 'QUARANTINE',
+    });
+    expect(ret.disposition).toBe('QUARANTINE');
+    expect(await stockOf(store, product.productId)).toMatchObject({
+      quantityOnHand: 8,
+      quantityQuarantined: 2,
+      quantityAvailable: 6,
+    });
+
+    const released = await store.releaseQuarantine({
+      productId: product.productId,
+      warehouseId: mainWarehouse,
+      quantity: 2,
+    });
+    expect(released.movementType).toBe('QUARANTINE_RELEASE');
+    expect((await stockOf(store, product.productId)).quantityAvailable).toBe(8);
+
+    await store.quarantine({ productId: product.productId, warehouseId: mainWarehouse, quantity: 3 });
+    const writeOff = await store.writeOffQuarantine({
+      productId: product.productId,
+      warehouseId: mainWarehouse,
+      quantity: 3,
+    });
+    expect(writeOff.movementType).toBe('DAMAGE_WRITE_OFF');
+    expect(writeOff.quantity).toBe(-3);
+    expect(await stockOf(store, product.productId)).toMatchObject({
+      quantityOnHand: 5,
+      quantityQuarantined: 0,
+    });
+
+    const entry = (await store.listJournals({})).find(
+      (j) => j.referenceId === writeOff.transactionId && j.referenceType === 'DAMAGE_WRITE_OFF',
+    );
+    expect(entry?.lines.find((l) => l.entryType === 'DEBIT')?.accountId).toBe(
+      operatingExpenses.accountId,
+    );
+    expect(entry?.totalDebit).toBe(30);
+
+    await expect(
+      store.releaseQuarantine({
+        productId: product.productId,
+        warehouseId: mainWarehouse,
+        quantity: 1,
+      }),
+    ).rejects.toMatchObject({ code: 'INSUFFICIENT_QUARANTINED_STOCK' });
+  });
+
+  it('suggests a top-up from reorder rules, raises a requisition, and fulfils it on receipt', async () => {
+    const store = await newStore();
+    const product = await stockedProduct(store, 'OPS-ORD-1', 10, 5);
+    await store.issue({ productId: product.productId, warehouseId: mainWarehouse, quantity: 4 });
+
+    await expect(
+      store.upsertReorderRule({
+        productId: product.productId,
+        warehouseId: mainWarehouse,
+        reorderPoint: 8,
+        targetQuantity: 4,
+      }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+    await store.upsertReorderRule({
+      productId: product.productId,
+      warehouseId: mainWarehouse,
+      reorderPoint: 8,
+      targetQuantity: 20,
+      leadTimeDays: 7,
+    });
+
+    const suggestion = (await store.reorderSuggestions(mainWarehouse)).find(
+      (s) => s.productId === product.productId,
+    );
+    expect(suggestion).toMatchObject({
+      quantityAvailable: 6,
+      reorderPoint: 8,
+      suggestedQuantity: 14,
+      estimatedCost: 70,
+    });
+
+    const requisition = await store.createPurchaseRequisition({
+      productId: product.productId,
+      warehouseId: mainWarehouse,
+      quantity: suggestion?.suggestedQuantity ?? 0,
+      source: 'REORDER_SUGGESTION',
+    });
+    expect(requisition.status).toBe('OPEN');
+
+    await store.receipt({
+      productId: product.productId,
+      warehouseId: mainWarehouse,
+      quantity: 14,
+      unitCost: 5,
+      referenceId: requisition.requisitionId,
+    });
+    const saved = (await store.listPurchaseRequisitions()).find(
+      (r) => r.requisitionId === requisition.requisitionId,
+    );
+    expect(saved).toMatchObject({ status: 'FULFILLED', quantityReceived: 14 });
+    expect((await stockOf(store, product.productId)).quantityOnHand).toBe(20);
+
+    const extra = await store.createPurchaseRequisition({
+      productId: product.productId,
+      warehouseId: mainWarehouse,
+      quantity: 5,
+    });
+    expect((await store.cancelPurchaseRequisition(extra.requisitionId)).status).toBe('CANCELLED');
+    await expect(store.cancelPurchaseRequisition(extra.requisitionId)).rejects.toMatchObject({
+      code: 'REQUISITION_NOT_OPEN',
+    });
   });
 });

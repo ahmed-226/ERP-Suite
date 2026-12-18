@@ -15,6 +15,9 @@ import type {
   CreateFiscalYearInput,
   CreateJournalInput,
   CreateProductInput,
+  CreatePurchaseRequisitionInput,
+  CreateReservationInput,
+  CreateReturnInput,
   CreateStocktakeInput,
   CreateWarehouseInput,
   DashboardStats,
@@ -26,6 +29,9 @@ import type {
   InventoryAgingReport,
   InventoryMovementSummaryFilter,
   InventoryMovementSummaryReport,
+  InventoryReservation,
+  InventoryReorderRule,
+  InventoryReturn,
   InventoryStock,
   InventoryTransaction,
   InventoryValuationReport,
@@ -38,8 +44,11 @@ import type {
   Product,
   ProductFilter,
   ProfitAndLossReport,
+  PurchaseRequisition,
+  QuarantineInput,
   ReceiptInput,
   ReopenPeriodInput,
+  ReorderSuggestion,
   RoleInfo,
   StockFilter,
   Stocktake,
@@ -47,6 +56,7 @@ import type {
   TrialBalanceFilter,
   TrialBalanceRow,
   UpdateAccountInput,
+  UpsertReorderRuleInput,
   UpdateJournalInput,
   UpdateProductInput,
   UpdateWarehouseInput,
@@ -107,6 +117,29 @@ export interface InventoryApi {
   issue(input: IssueInput): Promise<InventoryTransaction>;
   transfer(input: TransferInput): Promise<InventoryTransaction[]>;
   adjust(input: AdjustmentInput): Promise<InventoryTransaction>;
+  reservations(filter?: {
+    status?: InventoryReservation['status'];
+    productId?: string;
+    warehouseId?: string;
+  }): Promise<InventoryReservation[]>;
+  reservation(reservationId: string): Promise<InventoryReservation>;
+  createReservation(input: CreateReservationInput): Promise<InventoryReservation>;
+  releaseReservation(reservationId: string): Promise<InventoryReservation>;
+  returns(filter?: {
+    kind?: InventoryReturn['kind'];
+    productId?: string;
+    warehouseId?: string;
+  }): Promise<InventoryReturn[]>;
+  createReturn(input: CreateReturnInput): Promise<InventoryReturn>;
+  quarantine(input: QuarantineInput): Promise<InventoryTransaction>;
+  releaseQuarantine(input: QuarantineInput): Promise<InventoryTransaction>;
+  writeOffQuarantine(input: QuarantineInput): Promise<InventoryTransaction>;
+  reorderRules(): Promise<InventoryReorderRule[]>;
+  upsertReorderRule(input: UpsertReorderRuleInput): Promise<InventoryReorderRule>;
+  reorderSuggestions(warehouseId?: string): Promise<ReorderSuggestion[]>;
+  purchaseRequisitions(status?: PurchaseRequisition['status']): Promise<PurchaseRequisition[]>;
+  createPurchaseRequisition(input: CreatePurchaseRequisitionInput): Promise<PurchaseRequisition>;
+  cancelPurchaseRequisition(requisitionId: string): Promise<PurchaseRequisition>;
   stocktakes(warehouseId?: string): Promise<Stocktake[]>;
   stocktake(stocktakeId: string): Promise<Stocktake>;
   createStocktake(input: CreateStocktakeInput): Promise<Stocktake>;

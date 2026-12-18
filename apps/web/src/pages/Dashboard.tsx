@@ -12,8 +12,8 @@ const lowStockColumns: ColumnsType<InventoryStock> = [
   { title: 'Product', dataIndex: 'productName' },
   { title: 'Warehouse', dataIndex: 'warehouseCode', width: 120 },
   {
-    title: 'On hand',
-    dataIndex: 'quantityOnHand',
+    title: 'Available',
+    dataIndex: 'quantityAvailable',
     width: 100,
     align: 'right',
     render: (value: number, row) => (

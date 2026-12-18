@@ -3,29 +3,27 @@ import {
   createFiscalPeriodSchema,
   createFiscalYearSchema,
   Decimal,
-  money,
-  moneyToNumber,
   reopenPeriodSchema,
-  sumMoney,
   SYSTEM_ACCOUNT_CODES,
 } from '@erp/shared';
 import { prisma } from '../../db/db';
+import type { Prisma } from '../../generated/prisma/client';
 import { ApiError, notFound } from '../../lib/errors';
 import { requireAuth, requirePermission } from '../../middleware/auth';
 import { nextEntryNumber } from '../journals/journal.view';
-import { assertPeriodOpen, assertRangesWithinYear, formatDateOnly, toDateOnly } from './fiscal.service';
+import { assertRangesWithinYear, formatDateOnly, toDateOnly } from './fiscal.service';
 
 export const fiscalRouter = Router();
 
 fiscalRouter.use(requireAuth);
 
-const yearInclude = {
+const yearInclude: Prisma.FiscalYearInclude = {
   closedByUser: { select: { fullName: true } },
   periods: {
     include: { closedByUser: { select: { fullName: true } } },
-    orderBy: [{ periodNumber: 'asc' as const }],
+    orderBy: [{ periodNumber: 'asc' }],
   },
-} as const;
+};
 
 function serializePeriod(p: {
   periodId: string;
@@ -38,7 +36,7 @@ function serializePeriod(p: {
   status: 'OPEN' | 'CLOSED';
   closedAt: Date | null;
   closedBy: string | null;
-  closedByUser: { fullName: string } | null;
+  closedByUser?: { fullName: string } | null;
 }) {
   return {
     periodId: p.periodId,

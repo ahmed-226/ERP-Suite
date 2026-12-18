@@ -292,6 +292,27 @@ async function main(): Promise<void> {
     });
   }
 
+  // Opening allocations behind the seeded quantityReserved aggregates.
+  const demoReservations = [
+    { reservationId: '99999999-0000-0000-0000-000000000201', sku: 'DEMO-101', warehouseId: whId.get('MAIN')!, quantity: 4 },
+    { reservationId: '99999999-0000-0000-0000-000000000202', sku: 'DEMO-102', warehouseId: whId.get('MAIN')!, quantity: 1 },
+    { reservationId: '99999999-0000-0000-0000-000000000203', sku: 'DEMO-103', warehouseId: whId.get('MAIN')!, quantity: 2 },
+  ];
+  for (const r of demoReservations) {
+    await prisma.inventoryReservation.upsert({
+      where: { reservationId: r.reservationId },
+      update: { quantity: r.quantity },
+      create: {
+        reservationId: r.reservationId,
+        companyId: COMPANY_ID,
+        productId: productBySku.get(r.sku)!.productId,
+        warehouseId: r.warehouseId,
+        quantity: r.quantity,
+        createdBy: STORE_ID,
+      },
+    });
+  }
+
   const accountId = new Map(
     (await prisma.chartOfAccount.findMany({ where: { companyId: COMPANY_ID } })).map((a) => [a.accountCode, a.accountId]),
   );

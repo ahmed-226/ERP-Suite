@@ -69,6 +69,18 @@ export interface SeedStock {
   quantityReserved: number;
 }
 
+/** Opening allocations backing the seeded `quantityReserved` aggregates. */
+export interface SeedReservation {
+  reservationId: string;
+  productId: string;
+  warehouseId: string;
+  quantity: number;
+  fulfilledQuantity: number;
+  referenceId: string | null;
+  createdBy: string;
+  createdAt: string;
+}
+
 export interface SeedMovement {
   transactionId: string;
   productId: string;
@@ -109,6 +121,7 @@ export interface SeedData {
   warehouses: SeedWarehouse[];
   products: SeedProduct[];
   stock: SeedStock[];
+  reservations: SeedReservation[];
   movements: SeedMovement[];
   journals: SeedJournal[];
 }
@@ -208,6 +221,12 @@ const stock: SeedStock[] = [
   { productId: products[2].productId, warehouseId: warehouses[0].warehouseId, quantityOnHand: 3, quantityReserved: 1 },
   { productId: products[3].productId, warehouseId: warehouses[1].warehouseId, quantityOnHand: 300, quantityReserved: 0 },
   { productId: products[4].productId, warehouseId: warehouses[0].warehouseId, quantityOnHand: 40, quantityReserved: 2 },
+];
+
+const reservations: SeedReservation[] = [
+  { reservationId: '99999999-0000-0000-0000-000000000001', productId: products[0].productId, warehouseId: warehouses[0].warehouseId, quantity: 5, fulfilledQuantity: 0, referenceId: null, createdBy: users[2].userId, createdAt: '2026-01-06T10:00:00.000Z' },
+  { reservationId: '99999999-0000-0000-0000-000000000002', productId: products[2].productId, warehouseId: warehouses[0].warehouseId, quantity: 1, fulfilledQuantity: 0, referenceId: null, createdBy: users[2].userId, createdAt: '2026-01-06T10:05:00.000Z' },
+  { reservationId: '99999999-0000-0000-0000-000000000003', productId: products[4].productId, warehouseId: warehouses[0].warehouseId, quantity: 2, fulfilledQuantity: 0, referenceId: null, createdBy: users[2].userId, createdAt: '2026-01-06T10:10:00.000Z' },
 ];
 
 const movements: SeedMovement[] = [
@@ -319,6 +338,7 @@ export const seed: SeedData = {
   warehouses,
   products,
   stock,
+  reservations,
   movements,
   journals,
 };

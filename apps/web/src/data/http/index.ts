@@ -15,6 +15,9 @@ import type {
   CreateFiscalYearInput,
   CreateJournalInput,
   CreateProductInput,
+  CreatePurchaseRequisitionInput,
+  CreateReservationInput,
+  CreateReturnInput,
   CreateStocktakeInput,
   CreateWarehouseInput,
   DashboardStats,
@@ -26,6 +29,9 @@ import type {
   InventoryAgingReport,
   InventoryMovementSummaryFilter,
   InventoryMovementSummaryReport,
+  InventoryReservation,
+  InventoryReorderRule,
+  InventoryReturn,
   InventoryStock,
   InventoryTransaction,
   InventoryValuationReport,
@@ -38,8 +44,11 @@ import type {
   Product,
   ProductFilter,
   ProfitAndLossReport,
+  PurchaseRequisition,
+  QuarantineInput,
   ReceiptInput,
   ReopenPeriodInput,
+  ReorderSuggestion,
   RoleInfo,
   StockFilter,
   Stocktake,
@@ -47,6 +56,7 @@ import type {
   TrialBalanceFilter,
   TrialBalanceRow,
   UpdateAccountInput,
+  UpsertReorderRuleInput,
   UpdateJournalInput,
   UpdateProductInput,
   UpdateWarehouseInput,
@@ -69,7 +79,7 @@ const boolParam = (value?: boolean): string | undefined =>
 
 async function request<T>(
   client: AxiosInstance,
-  method: 'get' | 'post' | 'patch' | 'delete',
+  method: 'get' | 'post' | 'patch' | 'put' | 'delete',
   url: string,
   body?: unknown,
   params?: Record<string, string | undefined>,
@@ -174,6 +184,40 @@ export function createHttpDataSource(
       issue: (input: IssueInput) => post<InventoryTransaction>('/inventory/issues', input),
       transfer: (input: TransferInput) => post<InventoryTransaction[]>('/inventory/transfers', input),
       adjust: (input: AdjustmentInput) => post<InventoryTransaction>('/inventory/adjustments', input),
+      reservations: (filter: { status?: string; productId?: string; warehouseId?: string } = {}) =>
+        get<InventoryReservation[]>('/inventory/reservations', {
+          status: filter.status,
+          productId: filter.productId,
+          warehouseId: filter.warehouseId,
+        }),
+      reservation: (reservationId) => get<InventoryReservation>(`/inventory/reservations/${reservationId}`),
+      createReservation: (input: CreateReservationInput) =>
+        post<InventoryReservation>('/inventory/reservations', input),
+      releaseReservation: (reservationId) =>
+        post<InventoryReservation>(`/inventory/reservations/${reservationId}/release`, {}),
+      returns: (filter: { kind?: string; productId?: string; warehouseId?: string } = {}) =>
+        get<InventoryReturn[]>('/inventory/returns', {
+          kind: filter.kind,
+          productId: filter.productId,
+          warehouseId: filter.warehouseId,
+        }),
+      createReturn: (input: CreateReturnInput) => post<InventoryReturn>('/inventory/returns', input),
+      quarantine: (input: QuarantineInput) => post<InventoryTransaction>('/inventory/quarantine', input),
+      releaseQuarantine: (input: QuarantineInput) =>
+        post<InventoryTransaction>('/inventory/quarantine/release', input),
+      writeOffQuarantine: (input: QuarantineInput) =>
+        post<InventoryTransaction>('/inventory/quarantine/write-off', input),
+      reorderRules: () => get<InventoryReorderRule[]>('/inventory/reorder-rules'),
+      upsertReorderRule: (input: UpsertReorderRuleInput) =>
+        request<InventoryReorderRule>(client, 'put', '/inventory/reorder-rules', input),
+      reorderSuggestions: (warehouseId?: string) =>
+        get<ReorderSuggestion[]>('/inventory/reorder-suggestions', { warehouseId }),
+      purchaseRequisitions: (status?: string) =>
+        get<PurchaseRequisition[]>('/inventory/purchase-requisitions', { status }),
+      createPurchaseRequisition: (input: CreatePurchaseRequisitionInput) =>
+        post<PurchaseRequisition>('/inventory/purchase-requisitions', input),
+      cancelPurchaseRequisition: (requisitionId) =>
+        post<PurchaseRequisition>(`/inventory/purchase-requisitions/${requisitionId}/cancel`, {}),
       stocktakes: (warehouseId?: string) =>
         get<Stocktake[]>('/inventory/stocktakes', { warehouseId }),
       stocktake: (stocktakeId) => get<Stocktake>(`/inventory/stocktakes/${stocktakeId}`),

@@ -19,6 +19,9 @@ import {
   type CreateFiscalYearInput,
   type CreateJournalInput,
   type CreateProductInput,
+  type CreatePurchaseRequisitionInput,
+  type CreateReservationInput,
+  type CreateReturnInput,
   type CreateStocktakeInput,
   type CreateWarehouseInput,
   type DashboardStats,
@@ -31,6 +34,9 @@ import {
   type InventoryAgingReport,
   type InventoryMovementSummaryFilter,
   type InventoryMovementSummaryReport,
+  type InventoryReservation,
+  type InventoryReorderRule,
+  type InventoryReturn,
   type InventoryStock,
   type InventoryTransaction,
   type InventoryValuationReport,
@@ -46,14 +52,20 @@ import {
   type Product,
   type ProductFilter,
   type ProfitAndLossReport,
+  type PurchaseRequisition,
+  type QuarantineInput,
   type ReceiptInput,
   type ReopenPeriodInput,
+  type ReservationStatus,
+  type ReorderSuggestion,
+  type ReturnDisposition,
   type StockFilter,
   type Stocktake,
   type StocktakeLine,
   type StocktakeStatus,
   type TransferInput,
   type TrialBalanceFilter,
+  type UpsertReorderRuleInput,
   type TrialBalanceRow,
   type UpdateAccountInput,
   type UpdateJournalInput,
@@ -74,7 +86,56 @@ interface StockRow {
   warehouseId: string;
   quantityOnHand: number;
   quantityReserved: number;
+  quantityQuarantined: number;
   updatedAt: string;
+}
+
+interface ReservationRow {
+  reservationId: string;
+  productId: string;
+  warehouseId: string;
+  quantity: number;
+  fulfilledQuantity: number;
+  status: ReservationStatus;
+  referenceId: string | null;
+  createdBy: string;
+  createdAt: string;
+}
+
+interface ReturnRow {
+  returnId: string;
+  kind: 'CUSTOMER' | 'SUPPLIER';
+  disposition: ReturnDisposition | null;
+  originalTransactionId: string;
+  movementId: string | null;
+  journalEntryId: string | null;
+  productId: string;
+  warehouseId: string;
+  quantity: number;
+  unitCost: number;
+  createdBy: string;
+  createdAt: string;
+}
+
+interface ReorderRuleRow {
+  ruleId: string;
+  productId: string;
+  warehouseId: string;
+  reorderPoint: number;
+  targetQuantity: number | null;
+  leadTimeDays: number;
+}
+
+interface RequisitionRow {
+  requisitionId: string;
+  productId: string;
+  warehouseId: string;
+  quantity: number;
+  quantityReceived: number;
+  status: PurchaseRequisition['status'];
+  source: PurchaseRequisition['source'];
+  createdBy: string;
+  createdAt: string;
 }
 
 interface MovementRow {
@@ -177,6 +238,10 @@ export class MockStore {
   private journals: JournalEntry[];
   private users: { userId: string; roleCode: string; isActive: boolean }[];
   private stocktakes: StocktakeRow[];
+  private reservations: ReservationRow[];
+  private returns: ReturnRow[];
+  private reorderRules: ReorderRuleRow[];
+  private requisitions: RequisitionRow[];
   private fiscalYears: FiscalYearRow[];
   private fiscalPeriods: FiscalPeriodRow[];
   private fiscalEvents: FiscalEventRow[];
@@ -232,8 +297,16 @@ export class MockStore {
       warehouseId: s.warehouseId,
       quantityOnHand: s.quantityOnHand,
       quantityReserved: s.quantityReserved,
+      quantityQuarantined: 0,
       updatedAt: seedCreatedAt,
     }));
+    this.reservations = seed.reservations.map((r) => ({
+      ...r,
+      status: (r.fulfilledQuantity >= r.quantity ? 'FULFILLED' : 'ACTIVE') as ReservationStatus,
+    }));
+    this.returns = [];
+    this.reorderRules = [];
+    this.requisitions = [];
     this.movements = seed.movements.map((m) => ({ ...m }));
     this.journals = seed.journals.map((j) => this.buildEntry(j));
     this.users = seed.users.map((u) => ({ userId: u.userId, roleCode: u.roleCode, isActive: true }));
@@ -1162,9 +1235,14 @@ export class MockStore {
 
   // ----------------------------------------------------------- inventory
 
+  private availableOf(row: StockRow): number {
+    return row.quantityOnHand - row.quantityReserved - row.quantityQuarantined;
+  }
+
   private enrichStock(row: StockRow): InventoryStock {
     const product = this.productById(row.productId);
     const warehouse = this.warehouseById(row.warehouseId);
+    const quantityAvailable = this.availableOf(row);
     return {
       stockId: row.stockId,
       productId: row.productId,
@@ -1175,8 +1253,10 @@ export class MockStore {
       warehouseName: warehouse.name,
       quantityOnHand: row.quantityOnHand,
       quantityReserved: row.quantityReserved,
+      quantityQuarantined: row.quantityQuarantined,
+      quantityAvailable,
       reorderThreshold: product.reorderThreshold,
-      isLowStock: row.quantityOnHand <= product.reorderThreshold,
+      isLowStock: quantityAvailable <= product.reorderThreshold,
       updatedAt: row.updatedAt,
     };
   }
@@ -1214,6 +1294,7 @@ export class MockStore {
         warehouseId,
         quantityOnHand: 0,
         quantityReserved: 0,
+        quantityQuarantined: 0,
         updatedAt: new Date().toISOString(),
       };
       this.stock.push(row);
@@ -1332,6 +1413,20 @@ export class MockStore {
       );
     }
 
+    if (input.referenceId) {
+      const requisition = this.requisitions.find(
+        (r) =>
+          r.requisitionId === input.referenceId &&
+          r.productId === input.productId &&
+          r.warehouseId === input.warehouseId &&
+          r.status === 'OPEN',
+      );
+      if (requisition) {
+        requisition.quantityReceived += input.quantity;
+        if (requisition.quantityReceived >= requisition.quantity) requisition.status = 'FULFILLED';
+      }
+    }
+
     return this.enrichMovement(movement);
   }
 
@@ -1342,17 +1437,51 @@ export class MockStore {
     const product = this.productById(input.productId);
     this.warehouseById(input.warehouseId);
 
+    let reservation: ReservationRow | undefined;
+    if (input.reservationId) {
+      reservation = this.reservations.find((r) => r.reservationId === input.reservationId);
+      if (!reservation) throw new DataError('NOT_FOUND', 'Reservation not found', 404);
+      if (reservation.productId !== input.productId || reservation.warehouseId !== input.warehouseId) {
+        throw new DataError(
+          'RESERVATION_MISMATCH',
+          'Reservation does not match the issue product/warehouse',
+          422,
+        );
+      }
+      if (reservation.status !== 'ACTIVE') {
+        throw new DataError('RESERVATION_NOT_ACTIVE', 'Reservation is no longer active', 409);
+      }
+      const remaining = reservation.quantity - reservation.fulfilledQuantity;
+      if (input.quantity > remaining) {
+        throw new DataError(
+          'RESERVATION_EXCEEDED',
+          `Issue of ${input.quantity} exceeds the ${remaining} units left on this reservation`,
+          422,
+        );
+      }
+    }
+
     const row = this.findStock(input.productId, input.warehouseId);
-    const available = row ? row.quantityOnHand : 0;
-    if (available < input.quantity) {
+    const available = reservation
+      ? reservation.quantity - reservation.fulfilledQuantity
+      : row
+        ? this.availableOf(row)
+        : 0;
+    if (!reservation && available < input.quantity) {
       throw new DataError(
         'INSUFFICIENT_STOCK',
         `Only ${available} units of ${product.sku} available in this warehouse`,
+        422,
       );
     }
 
     const unitCost = product.averageCost;
     row!.quantityOnHand -= input.quantity;
+    if (reservation) {
+      row!.quantityReserved -= input.quantity;
+      reservation.fulfilledQuantity += input.quantity;
+      if (reservation.fulfilledQuantity >= reservation.quantity) reservation.status = 'FULFILLED';
+    }
     row!.updatedAt = new Date().toISOString();
 
     const movement = this.addMovement(
@@ -1388,11 +1517,12 @@ export class MockStore {
     this.warehouseById(input.toWarehouseId);
 
     const from = this.findStock(input.productId, input.fromWarehouseId);
-    const available = from ? from.quantityOnHand : 0;
+    const available = from ? this.availableOf(from) : 0;
     if (available < input.quantity) {
       throw new DataError(
         'INSUFFICIENT_STOCK',
         `Only ${available} units of ${product.sku} available to transfer`,
+        422,
       );
     }
 
@@ -1431,10 +1561,11 @@ export class MockStore {
 
     const row = this.upsertStock(input.productId, input.warehouseId);
     const next = row.quantityOnHand + input.quantityDelta;
-    if (next < 0) {
+    if (next < row.quantityReserved + row.quantityQuarantined) {
       throw new DataError(
         'INSUFFICIENT_STOCK',
-        `Adjustment would make ${product.sku} stock negative`,
+        `Only ${this.availableOf(row)} units of ${product.sku} are available to adjust`,
+        422,
       );
     }
     row.quantityOnHand = next;
@@ -1467,6 +1598,523 @@ export class MockStore {
       );
     }
     return this.enrichMovement(movement);
+  }
+
+  // ------------------------------------------------------- reservations
+
+  private enrichReservation(row: ReservationRow): InventoryReservation {
+    const product = this.productById(row.productId);
+    const warehouse = this.warehouseById(row.warehouseId);
+    return {
+      reservationId: row.reservationId,
+      productId: row.productId,
+      warehouseId: row.warehouseId,
+      sku: product.sku,
+      productName: product.name,
+      warehouseCode: warehouse.code,
+      warehouseName: warehouse.name,
+      quantity: row.quantity,
+      fulfilledQuantity: row.fulfilledQuantity,
+      remainingQuantity: row.quantity - row.fulfilledQuantity,
+      status: row.status,
+      referenceId: row.referenceId,
+      createdBy: row.createdBy,
+      createdByName: this.userName(row.createdBy),
+      createdAt: row.createdAt,
+    };
+  }
+
+  async listReservations(filter: {
+    status?: ReservationStatus;
+    productId?: string;
+    warehouseId?: string;
+  } = {}): Promise<InventoryReservation[]> {
+    await this.wait();
+    return this.reservations
+      .filter((r) => (filter.status ? r.status === filter.status : true))
+      .filter((r) => (filter.productId ? r.productId === filter.productId : true))
+      .filter((r) => (filter.warehouseId ? r.warehouseId === filter.warehouseId : true))
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+      .map((r) => this.enrichReservation(r));
+  }
+
+  async getReservation(reservationId: string): Promise<InventoryReservation> {
+    await this.wait();
+    const row = this.reservations.find((r) => r.reservationId === reservationId);
+    if (!row) throw new DataError('NOT_FOUND', 'Reservation not found', 404);
+    return this.enrichReservation(row);
+  }
+
+  async createReservation(input: CreateReservationInput): Promise<InventoryReservation> {
+    await this.wait();
+    const actor = this.requireActor();
+    const product = this.productById(input.productId);
+    this.warehouseById(input.warehouseId);
+
+    const row = this.upsertStock(input.productId, input.warehouseId);
+    const available = this.availableOf(row);
+    if (available < input.quantity) {
+      throw new DataError(
+        'INSUFFICIENT_STOCK',
+        `Only ${available} units of ${product.sku} available to reserve`,
+        422,
+      );
+    }
+    row.quantityReserved += input.quantity;
+    row.updatedAt = new Date().toISOString();
+
+    const reservation: ReservationRow = {
+      reservationId: uid(),
+      productId: input.productId,
+      warehouseId: input.warehouseId,
+      quantity: input.quantity,
+      fulfilledQuantity: 0,
+      status: 'ACTIVE',
+      referenceId: input.referenceId ?? null,
+      createdBy: actor,
+      createdAt: new Date().toISOString(),
+    };
+    this.reservations.push(reservation);
+    return this.enrichReservation(reservation);
+  }
+
+  async releaseReservation(reservationId: string): Promise<InventoryReservation> {
+    await this.wait();
+    this.requireActor();
+    const row = this.reservations.find((r) => r.reservationId === reservationId);
+    if (!row) throw new DataError('NOT_FOUND', 'Reservation not found', 404);
+    if (row.status !== 'ACTIVE') {
+      throw new DataError('RESERVATION_NOT_ACTIVE', 'Reservation is no longer active', 409);
+    }
+    const remaining = row.quantity - row.fulfilledQuantity;
+    if (remaining > 0) {
+      const stock = this.upsertStock(row.productId, row.warehouseId);
+      stock.quantityReserved -= remaining;
+      stock.updatedAt = new Date().toISOString();
+    }
+    row.status = 'RELEASED';
+    return this.enrichReservation(row);
+  }
+
+  // --------------------------------------------------------------- returns
+
+  private enrichReturn(row: ReturnRow): InventoryReturn {
+    const product = this.productById(row.productId);
+    const warehouse = this.warehouseById(row.warehouseId);
+    return {
+      returnId: row.returnId,
+      kind: row.kind,
+      disposition: row.disposition,
+      originalTransactionId: row.originalTransactionId,
+      transactionId: row.movementId,
+      journalEntryId: row.journalEntryId,
+      productId: row.productId,
+      warehouseId: row.warehouseId,
+      sku: product.sku,
+      productName: product.name,
+      warehouseCode: warehouse.code,
+      quantity: row.quantity,
+      unitCost: row.unitCost,
+      createdBy: row.createdBy,
+      createdByName: this.userName(row.createdBy),
+      createdAt: row.createdAt,
+    };
+  }
+
+  async listReturns(filter: { kind?: 'CUSTOMER' | 'SUPPLIER'; productId?: string; warehouseId?: string } = {}): Promise<InventoryReturn[]> {
+    await this.wait();
+    return this.returns
+      .filter((r) => (filter.kind ? r.kind === filter.kind : true))
+      .filter((r) => (filter.productId ? r.productId === filter.productId : true))
+      .filter((r) => (filter.warehouseId ? r.warehouseId === filter.warehouseId : true))
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+      .map((r) => this.enrichReturn(r));
+  }
+
+  async createReturn(input: CreateReturnInput): Promise<InventoryReturn> {
+    await this.wait();
+    const actor = this.requireActor();
+    this.assertPeriodOpen(today());
+
+    const original = this.movements.find((m) => m.transactionId === input.originalTransactionId);
+    if (!original) throw new DataError('NOT_FOUND', 'Original movement not found', 404);
+    const expectedType = input.kind === 'CUSTOMER' ? 'SALES_ISSUE' : 'GOODS_RECEIPT';
+    if (original.movementType !== expectedType) {
+      throw new DataError(
+        'RETURN_ORIGIN_MISMATCH',
+        `${input.kind} returns must reference a ${expectedType} movement`,
+        422,
+      );
+    }
+    const alreadyReturned = this.returns
+      .filter((r) => r.originalTransactionId === original.transactionId)
+      .reduce((sum, r) => sum + r.quantity, 0);
+    const remaining = Math.abs(original.quantity) - alreadyReturned;
+    if (input.quantity > remaining) {
+      throw new DataError(
+        'RETURN_QUANTITY_EXCEEDED',
+        `Return of ${input.quantity} exceeds the ${remaining} units still returnable on the original movement`,
+        422,
+      );
+    }
+    const product = this.productById(original.productId);
+    const disposition: ReturnDisposition | null =
+      input.kind === 'CUSTOMER' ? (input.disposition ?? 'GOOD') : null;
+    const unitCost = original.unitCost;
+
+    const stock = this.upsertStock(original.productId, original.warehouseId);
+    if (input.kind === 'CUSTOMER') {
+      stock.quantityOnHand += input.quantity;
+      if (disposition === 'QUARANTINE') stock.quantityQuarantined += input.quantity;
+    } else {
+      if (this.availableOf(stock) < input.quantity) {
+        throw new DataError(
+          'INSUFFICIENT_STOCK',
+          `Only ${this.availableOf(stock)} units of ${product.sku} available to return to supplier`,
+          422,
+        );
+      }
+      stock.quantityOnHand -= input.quantity;
+    }
+    stock.updatedAt = new Date().toISOString();
+
+    const movementType = input.kind === 'CUSTOMER' ? 'CUSTOMER_RETURN' : 'SUPPLIER_RETURN';
+    const movement = this.addMovement(
+      original.productId,
+      original.warehouseId,
+      movementType,
+      signedMovementQuantity(movementType, input.quantity),
+      unitCost,
+      null, // replaced with the return id below
+    );
+
+    let journalEntryId: string | null = null;
+    const amount = moneyToNumber(money(input.quantity).times(unitCost));
+    if (amount !== 0) {
+      const entry =
+        input.kind === 'CUSTOMER'
+          ? this.inventoryEntry(
+              'CUSTOMER_RETURN',
+              movement.transactionId,
+              this.accountByCode(SYSTEM_ACCOUNT_CODES.inventory).accountId,
+              this.accountByCode(SYSTEM_ACCOUNT_CODES.costOfGoodsSold).accountId,
+              amount,
+              `Customer return - ${product.sku}`,
+            )
+          : this.inventoryEntry(
+              'SUPPLIER_RETURN',
+              movement.transactionId,
+              this.accountByCode(SYSTEM_ACCOUNT_CODES.accountsPayable).accountId,
+              this.accountByCode(SYSTEM_ACCOUNT_CODES.inventory).accountId,
+              amount,
+              `Supplier return - ${product.sku}`,
+            );
+      journalEntryId = entry.entryId;
+    }
+
+    const row: ReturnRow = {
+      returnId: uid(),
+      kind: input.kind,
+      disposition,
+      originalTransactionId: original.transactionId,
+      movementId: movement.transactionId,
+      journalEntryId,
+      productId: original.productId,
+      warehouseId: original.warehouseId,
+      quantity: input.quantity,
+      unitCost,
+      createdBy: actor,
+      createdAt: new Date().toISOString(),
+    };
+    movement.referenceId = row.returnId;
+    this.returns.push(row);
+    return this.enrichReturn(row);
+  }
+
+  // ------------------------------------------------------------ quarantine
+
+  private quarantineMove(
+    input: QuarantineInput,
+    apply: (row: StockRow) => void,
+    movementType: MovementType,
+  ): MovementRow {
+    const product = this.productById(input.productId);
+    this.warehouseById(input.warehouseId);
+    const row = this.upsertStock(input.productId, input.warehouseId);
+    apply(row);
+    row.updatedAt = new Date().toISOString();
+    return this.addMovement(
+      input.productId,
+      input.warehouseId,
+      movementType,
+      signedMovementQuantity(movementType, input.quantity),
+      product.averageCost,
+      null,
+    );
+  }
+
+  async quarantine(input: QuarantineInput): Promise<InventoryTransaction> {
+    await this.wait();
+    this.requireActor();
+    const product = this.productById(input.productId);
+    const movement = this.quarantineMove(
+      input,
+      (row) => {
+        if (this.availableOf(row) < input.quantity) {
+          throw new DataError(
+            'INSUFFICIENT_STOCK',
+            `Only ${this.availableOf(row)} units of ${product.sku} available to quarantine`,
+            422,
+          );
+        }
+        row.quantityQuarantined += input.quantity;
+      },
+      'QUARANTINE',
+    );
+    return this.enrichMovement(movement);
+  }
+
+  async releaseQuarantine(input: QuarantineInput): Promise<InventoryTransaction> {
+    await this.wait();
+    this.requireActor();
+    const movement = this.quarantineMove(
+      input,
+      (row) => {
+        if (row.quantityQuarantined < input.quantity) {
+          throw new DataError(
+            'INSUFFICIENT_QUARANTINED_STOCK',
+            'Quarantined quantity cannot go below zero',
+            422,
+          );
+        }
+        row.quantityQuarantined -= input.quantity;
+      },
+      'QUARANTINE_RELEASE',
+    );
+    return this.enrichMovement(movement);
+  }
+
+  async writeOffQuarantine(input: QuarantineInput): Promise<InventoryTransaction> {
+    await this.wait();
+    this.requireActor();
+    this.assertPeriodOpen(today());
+    const product = this.productById(input.productId);
+    const movement = this.quarantineMove(
+      input,
+      (row) => {
+        if (row.quantityQuarantined < input.quantity) {
+          throw new DataError(
+            'INSUFFICIENT_QUARANTINED_STOCK',
+            'Quarantined quantity cannot go below zero',
+            422,
+          );
+        }
+        row.quantityQuarantined -= input.quantity;
+        row.quantityOnHand -= input.quantity;
+      },
+      'DAMAGE_WRITE_OFF',
+    );
+    const amount = moneyToNumber(money(input.quantity).times(product.averageCost));
+    if (amount !== 0) {
+      this.inventoryEntry(
+        'DAMAGE_WRITE_OFF',
+        movement.transactionId,
+        this.accountByCode(SYSTEM_ACCOUNT_CODES.operatingExpenses).accountId,
+        this.accountByCode(SYSTEM_ACCOUNT_CODES.inventory).accountId,
+        amount,
+        `Damaged stock write-off - ${product.sku}`,
+      );
+    }
+    return this.enrichMovement(movement);
+  }
+
+  // ------------------------------------------------------ reorder + requisitions
+
+  private enrichRule(row: ReorderRuleRow): InventoryReorderRule {
+    const product = this.productById(row.productId);
+    const warehouse = this.warehouseById(row.warehouseId);
+    return {
+      ruleId: row.ruleId,
+      productId: row.productId,
+      warehouseId: row.warehouseId,
+      sku: product.sku,
+      productName: product.name,
+      warehouseCode: warehouse.code,
+      warehouseName: warehouse.name,
+      reorderPoint: row.reorderPoint,
+      targetQuantity: row.targetQuantity,
+      leadTimeDays: row.leadTimeDays,
+    };
+  }
+
+  async listReorderRules(): Promise<InventoryReorderRule[]> {
+    await this.wait();
+    return [...this.reorderRules]
+      .sort((a, b) => this.productById(a.productId).sku.localeCompare(this.productById(b.productId).sku))
+      .map((r) => this.enrichRule(r));
+  }
+
+  async upsertReorderRule(input: UpsertReorderRuleInput): Promise<InventoryReorderRule> {
+    await this.wait();
+    this.requireActor();
+    this.productById(input.productId);
+    this.warehouseById(input.warehouseId);
+    const targetQuantity = input.targetQuantity ?? null;
+    if (targetQuantity != null && targetQuantity < input.reorderPoint) {
+      throw new DataError('VALIDATION_ERROR', 'Target quantity cannot be below the reorder point', 422);
+    }
+    const existing = this.reorderRules.find(
+      (r) => r.productId === input.productId && r.warehouseId === input.warehouseId,
+    );
+    if (existing) {
+      existing.reorderPoint = input.reorderPoint;
+      existing.targetQuantity = targetQuantity;
+      existing.leadTimeDays = input.leadTimeDays ?? 7;
+      return this.enrichRule(existing);
+    }
+    const row: ReorderRuleRow = {
+      ruleId: uid(),
+      productId: input.productId,
+      warehouseId: input.warehouseId,
+      reorderPoint: input.reorderPoint,
+      targetQuantity,
+      leadTimeDays: input.leadTimeDays ?? 7,
+    };
+    this.reorderRules.push(row);
+    return this.enrichRule(row);
+  }
+
+  async reorderSuggestions(warehouseId?: string): Promise<ReorderSuggestion[]> {
+    await this.wait();
+    const since = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    const demandByKey = new Map<string, number>();
+    for (const m of this.movements) {
+      if (m.movementType !== 'SALES_ISSUE') continue;
+      if (new Date(m.createdAt).getTime() < since) continue;
+      const key = `${m.productId}|${m.warehouseId}`;
+      demandByKey.set(key, (demandByKey.get(key) ?? 0) + Math.abs(m.quantity));
+    }
+
+    interface Bucket {
+      productId: string;
+      warehouseId: string;
+      row?: StockRow;
+    }
+    const buckets = new Map<string, Bucket>();
+    for (const s of this.stock) {
+      if (warehouseId && s.warehouseId !== warehouseId) continue;
+      buckets.set(`${s.productId}|${s.warehouseId}`, { productId: s.productId, warehouseId: s.warehouseId, row: s });
+    }
+    for (const r of this.reorderRules) {
+      if (warehouseId && r.warehouseId !== warehouseId) continue;
+      const key = `${r.productId}|${r.warehouseId}`;
+      if (!buckets.has(key)) buckets.set(key, { productId: r.productId, warehouseId: r.warehouseId });
+    }
+
+    const suggestions: ReorderSuggestion[] = [];
+    for (const bucket of buckets.values()) {
+      const product = this.productById(bucket.productId);
+      const warehouse = this.warehouseById(bucket.warehouseId);
+      const rule = this.reorderRules.find(
+        (r) => r.productId === bucket.productId && r.warehouseId === bucket.warehouseId,
+      );
+      const row = bucket.row;
+      const quantityOnHand = row?.quantityOnHand ?? 0;
+      const quantityReserved = row?.quantityReserved ?? 0;
+      const quantityQuarantined = row?.quantityQuarantined ?? 0;
+      const quantityAvailable = quantityOnHand - quantityReserved - quantityQuarantined;
+      const reorderPoint = rule?.reorderPoint ?? product.reorderThreshold;
+      if (quantityAvailable > reorderPoint) continue;
+      const leadTimeDays = rule?.leadTimeDays ?? 7;
+      const recentDemandQuantity = demandByKey.get(`${bucket.productId}|${bucket.warehouseId}`) ?? 0;
+      const leadDemand = Math.ceil((recentDemandQuantity / 30) * leadTimeDays);
+      const suggested =
+        rule?.targetQuantity != null
+          ? rule.targetQuantity - quantityAvailable
+          : reorderPoint - quantityAvailable + leadDemand;
+      const suggestedQuantity = Math.max(1, suggested);
+      suggestions.push({
+        productId: bucket.productId,
+        warehouseId: bucket.warehouseId,
+        sku: product.sku,
+        productName: product.name,
+        warehouseCode: warehouse.code,
+        warehouseName: warehouse.name,
+        quantityOnHand,
+        quantityReserved,
+        quantityQuarantined,
+        quantityAvailable,
+        reorderPoint,
+        targetQuantity: rule?.targetQuantity ?? null,
+        leadTimeDays,
+        recentDemandQuantity,
+        suggestedQuantity,
+        estimatedCost: moneyToNumber(money(suggestedQuantity).times(product.averageCost)),
+      });
+    }
+    suggestions.sort((a, b) => a.sku.localeCompare(b.sku));
+    return suggestions;
+  }
+
+  private enrichRequisition(row: RequisitionRow): PurchaseRequisition {
+    const product = this.productById(row.productId);
+    const warehouse = this.warehouseById(row.warehouseId);
+    return {
+      requisitionId: row.requisitionId,
+      productId: row.productId,
+      warehouseId: row.warehouseId,
+      sku: product.sku,
+      productName: product.name,
+      warehouseCode: warehouse.code,
+      warehouseName: warehouse.name,
+      quantity: row.quantity,
+      quantityReceived: row.quantityReceived,
+      status: row.status,
+      source: row.source,
+      createdBy: row.createdBy,
+      createdByName: this.userName(row.createdBy),
+      createdAt: row.createdAt,
+    };
+  }
+
+  async listPurchaseRequisitions(status?: PurchaseRequisition['status']): Promise<PurchaseRequisition[]> {
+    await this.wait();
+    return this.requisitions
+      .filter((r) => (status ? r.status === status : true))
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+      .map((r) => this.enrichRequisition(r));
+  }
+
+  async createPurchaseRequisition(input: CreatePurchaseRequisitionInput): Promise<PurchaseRequisition> {
+    await this.wait();
+    const actor = this.requireActor();
+    this.productById(input.productId);
+    this.warehouseById(input.warehouseId);
+    const row: RequisitionRow = {
+      requisitionId: uid(),
+      productId: input.productId,
+      warehouseId: input.warehouseId,
+      quantity: input.quantity,
+      quantityReceived: 0,
+      status: 'OPEN',
+      source: input.source ?? 'MANUAL',
+      createdBy: actor,
+      createdAt: new Date().toISOString(),
+    };
+    this.requisitions.push(row);
+    return this.enrichRequisition(row);
+  }
+
+  async cancelPurchaseRequisition(requisitionId: string): Promise<PurchaseRequisition> {
+    await this.wait();
+    this.requireActor();
+    const row = this.requisitions.find((r) => r.requisitionId === requisitionId);
+    if (!row) throw new DataError('NOT_FOUND', 'Purchase requisition not found', 404);
+    if (row.status !== 'OPEN') {
+      throw new DataError('REQUISITION_NOT_OPEN', 'Only open requisitions can be cancelled', 409);
+    }
+    row.status = 'CANCELLED';
+    return this.enrichRequisition(row);
   }
 
   // ----------------------------------------------------------- stocktakes
@@ -1571,10 +2219,10 @@ export class MockStore {
       const product = this.productById(line.productId);
       const stock = this.upsertStock(line.productId, row.warehouseId);
       const next = stock.quantityOnHand + line.variance;
-      if (next < 0) {
+      if (next < stock.quantityReserved + stock.quantityQuarantined) {
         throw new DataError(
           'INSUFFICIENT_STOCK',
-          `Applying count would make ${product.sku} stock negative`,
+          `Applying count would make ${product.sku} stock fall below its reserved/quarantined allocation`,
           422,
         );
       }

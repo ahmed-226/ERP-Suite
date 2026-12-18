@@ -13,7 +13,7 @@ import {
   trialBalanceFilterSchema,
 } from '@erp/shared';
 import { prisma } from '../../db/db';
-import { ApiError, notFound } from '../../lib/errors';
+import { notFound } from '../../lib/errors';
 import { requireAuth, requirePermission } from '../../middleware/auth';
 import { entryInclude, serializeEntry } from '../journals/journal.view';
 
@@ -616,8 +616,10 @@ reportRouter.get('/dashboard', requirePermission('reports:read'), async (req, re
   const draftJournals = Number(statusCounts.find((s) => s.status === 'DRAFT')?._count._all ?? 0);
   const postedJournals = Number(statusCounts.find((s) => s.status === 'POSTED')?._count._all ?? 0);
 
+  const available = (s: (typeof stock)[number]) =>
+    s.quantityOnHand - s.quantityReserved - s.quantityQuarantined;
   const lowStock = stock
-    .filter((s) => s.quantityOnHand <= s.product.reorderThreshold)
+    .filter((s) => available(s) <= s.product.reorderThreshold)
     .sort((a, b) => a.product.sku.localeCompare(b.product.sku))
     .slice(0, 5);
 
@@ -631,7 +633,7 @@ reportRouter.get('/dashboard', requirePermission('reports:read'), async (req, re
       Number(statusCounts.find((s) => s.status === 'VOIDED')?._count._all ?? 0),
     draftJournals,
     postedJournals,
-    lowStockCount: stock.filter((s) => s.quantityOnHand <= s.product.reorderThreshold).length,
+    lowStockCount: stock.filter((s) => available(s) <= s.product.reorderThreshold).length,
     totalStockUnits: stock.reduce((sum, s) => sum + s.quantityOnHand, 0),
     recentJournals: recentJournalsRaw.map((entry) => serializeEntry(entry)),
     lowStock: lowStock.map((s) => ({
@@ -644,8 +646,10 @@ reportRouter.get('/dashboard', requirePermission('reports:read'), async (req, re
       warehouseName: s.warehouse.name,
       quantityOnHand: s.quantityOnHand,
       quantityReserved: s.quantityReserved,
+      quantityQuarantined: s.quantityQuarantined,
+      quantityAvailable: available(s),
       reorderThreshold: s.product.reorderThreshold,
-      isLowStock: s.quantityOnHand <= s.product.reorderThreshold,
+      isLowStock: available(s) <= s.product.reorderThreshold,
       updatedAt: s.updatedAt.toISOString(),
     })),
   });

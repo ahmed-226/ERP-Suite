@@ -46,6 +46,38 @@ enum MovementType {
   TRANSFER_IN
   TRANSFER_OUT
   ADJUSTMENT
+  CUSTOMER_RETURN
+  SUPPLIER_RETURN
+  QUARANTINE
+  QUARANTINE_RELEASE
+  DAMAGE_WRITE_OFF
+}
+
+enum ReservationStatus {
+  ACTIVE
+  FULFILLED
+  RELEASED
+}
+
+enum ReturnKind {
+  CUSTOMER
+  SUPPLIER
+}
+
+enum ReturnDisposition {
+  GOOD
+  QUARANTINE
+}
+
+enum RequisitionStatus {
+  OPEN
+  FULFILLED
+  CANCELLED
+}
+
+enum RequisitionSource {
+  MANUAL
+  REORDER_SUGGESTION
 }
 
 enum StocktakeStatus {
@@ -79,6 +111,10 @@ model Company {
   inventoryTransactions    InventoryTransaction[]
   inventoryIdempotencyKeys InventoryIdempotencyKey[]
   stocktakes               Stocktake[]
+  reservations             InventoryReservation[]
+  returns                  InventoryReturn[]
+  reorderRules             InventoryReorderRule[]
+  purchaseRequisitions     PurchaseRequisition[]
   fiscalYears              FiscalYear[]
   fiscalPeriods            FiscalPeriod[]
   fiscalEvents             FiscalEvent[]
@@ -101,6 +137,9 @@ model User {
   movements  InventoryTransaction[] @relation("movement_created_by")
   stocktakesCreated Stocktake[] @relation("stocktake_created_by")
   stocktakesApplied Stocktake[] @relation("stocktake_applied_by")
+  reservationsCreated InventoryReservation[] @relation("reservation_created_by")
+  returnsCreated InventoryReturn[] @relation("return_created_by")
+  requisitionsCreated PurchaseRequisition[] @relation("requisition_created_by")
   fiscalEvents      FiscalEvent[] @relation("fiscal_event_actor")
   fiscalYearsClosed FiscalYear[]  @relation("fiscal_year_closed_by")
   fiscalPeriodsClosed FiscalPeriod[] @relation("fiscal_period_closed_by")
@@ -234,6 +273,10 @@ model Warehouse {
   stock      InventoryStock[]
   movements  InventoryTransaction[]
   stocktakes Stocktake[]
+  reservations InventoryReservation[]
+  returns    InventoryReturn[]
+  reorderRules InventoryReorderRule[]
+  purchaseRequisitions PurchaseRequisition[]
 
   @@unique([companyId, code])
   @@index([code])
@@ -256,6 +299,10 @@ model Product {
   stock          InventoryStock[]
   movements      InventoryTransaction[]
   stocktakeLines StocktakeLine[]
+  reservations   InventoryReservation[]
+  returns        InventoryReturn[]
+  reorderRules   InventoryReorderRule[]
+  purchaseRequisitions PurchaseRequisition[]
 
   @@unique([companyId, sku])
   @@index([sku])
@@ -271,6 +318,7 @@ model InventoryStock {
   warehouseId      String   @map("warehouse_id") @db.Uuid
   quantityOnHand   Int      @default(0) @map("quantity_on_hand")
   quantityReserved Int      @default(0) @map("quantity_reserved")
+  quantityQuarantined Int   @default(0) @map("quantity_quarantined")
   updatedAt        DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   company   Company   @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
@@ -299,6 +347,8 @@ model InventoryTransaction {
   product        Product   @relation(fields: [productId], references: [productId], onDelete: Restrict)
   warehouse      Warehouse @relation(fields: [warehouseId], references: [warehouseId], onDelete: Restrict)
   createdByUser  User      @relation("movement_created_by", fields: [createdBy], references: [userId], onDelete: Restrict)
+  returnsAgainst InventoryReturn[] @relation("return_original")
+  returnMovement InventoryReturn? @relation("return_movement")
 
   @@index([productId, warehouseId, createdAt(sort: Desc)])
   @@map("inventory_transactions")
@@ -367,7 +417,7 @@ model FiscalYear {
   status         FiscalYearStatus @default(OPEN)
   closedAt       DateTime?        @map("closed_at") @db.Timestamptz(6)
   closedBy       String?          @map("closed_by") @db.Uuid
-  closingEntryId String?          @map("closing_entry_id") @db.Uuid
+  closingEntryId String?          @unique @map("closing_entry_id") @db.Uuid
   createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
 
   company      Company       @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
@@ -421,4 +471,104 @@ model FiscalEvent {
 
   @@index([companyId, createdAt(sort: Desc)])
   @@map("fiscal_events")
+}
+
+/// Allocation of available stock to a fulfilment promise. The aggregate
+/// `inventory_stock.quantity_reserved` is the sum of ACTIVE `remaining`
+/// quantities and is maintained in the same transaction as every transition.
+model InventoryReservation {
+  reservationId      String            @id @default(uuid()) @map("reservation_id") @db.Uuid
+  companyId          String            @map("company_id") @db.Uuid
+  productId          String            @map("product_id") @db.Uuid
+  warehouseId        String            @map("warehouse_id") @db.Uuid
+  quantity           Int
+  fulfilledQuantity  Int               @default(0) @map("fulfilled_quantity")
+  status             ReservationStatus @default(ACTIVE)
+  referenceId        String?           @map("reference_id") @db.Uuid
+  createdBy          String            @map("created_by") @db.Uuid
+  createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  company   Company   @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  product   Product   @relation(fields: [productId], references: [productId], onDelete: Restrict)
+  warehouse Warehouse @relation(fields: [warehouseId], references: [warehouseId], onDelete: Restrict)
+  creator   User      @relation("reservation_created_by", fields: [createdBy], references: [userId], onDelete: Restrict)
+
+  @@index([companyId, warehouseId, createdAt(sort: Desc)])
+  @@map("inventory_reservations")
+}
+
+/// A customer or supplier return against one original movement. `unitCost` is
+/// copied from that movement server-side; the return's own movement and GL
+/// entry are linked back via `movementId`/`journalEntryId`.
+model InventoryReturn {
+  returnId              String             @id @default(uuid()) @map("return_id") @db.Uuid
+  companyId             String             @map("company_id") @db.Uuid
+  kind                  ReturnKind
+  disposition           ReturnDisposition?
+  originalTransactionId String             @map("original_transaction_id") @db.Uuid
+  movementId            String?            @unique @map("movement_id") @db.Uuid
+  journalEntryId        String?            @map("journal_entry_id") @db.Uuid
+  productId             String             @map("product_id") @db.Uuid
+  warehouseId           String             @map("warehouse_id") @db.Uuid
+  quantity              Int
+  unitCost              Decimal            @map("unit_cost") @db.Decimal(15, 4)
+  createdBy             String             @map("created_by") @db.Uuid
+  createdAt             DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  company   Company             @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  original  InventoryTransaction @relation("return_original", fields: [originalTransactionId], references: [transactionId], onDelete: Restrict)
+  movement  InventoryTransaction? @relation("return_movement", fields: [movementId], references: [transactionId], onDelete: Restrict)
+  product   Product             @relation(fields: [productId], references: [productId], onDelete: Restrict)
+  warehouse Warehouse           @relation(fields: [warehouseId], references: [warehouseId], onDelete: Restrict)
+  creator   User                @relation("return_created_by", fields: [createdBy], references: [userId], onDelete: Restrict)
+
+  @@index([companyId, originalTransactionId])
+  @@index([companyId, warehouseId, createdAt(sort: Desc)])
+  @@map("inventory_returns")
+}
+
+/// Per-(product, warehouse) replenishment rule. Without a rule the product's
+/// company-wide `reorderThreshold` is the reorder point and there is no
+/// order-up-to target.
+model InventoryReorderRule {
+  ruleId         String  @id @default(uuid()) @map("rule_id") @db.Uuid
+  companyId      String  @map("company_id") @db.Uuid
+  productId      String  @map("product_id") @db.Uuid
+  warehouseId    String  @map("warehouse_id") @db.Uuid
+  reorderPoint   Int     @map("reorder_point")
+  targetQuantity Int?    @map("target_quantity")
+  leadTimeDays   Int     @default(7) @map("lead_time_days")
+
+  company   Company   @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  product   Product   @relation(fields: [productId], references: [productId], onDelete: Restrict)
+  warehouse Warehouse @relation(fields: [warehouseId], references: [warehouseId], onDelete: Restrict)
+
+  @@unique([productId, warehouseId])
+  @@index([companyId])
+  @@map("inventory_reorder_rules")
+}
+
+/// Purchase document raised from a reorder suggestion (or manually). A goods
+/// receipt whose `referenceId` points at an OPEN requisition for the same
+/// product/warehouse receives against it; reaching the ordered quantity
+/// fulfils it.
+model PurchaseRequisition {
+  requisitionId    String            @id @default(uuid()) @map("requisition_id") @db.Uuid
+  companyId        String            @map("company_id") @db.Uuid
+  productId        String            @map("product_id") @db.Uuid
+  warehouseId      String            @map("warehouse_id") @db.Uuid
+  quantity         Int
+  quantityReceived Int               @default(0) @map("quantity_received")
+  status           RequisitionStatus @default(OPEN)
+  source           RequisitionSource @default(MANUAL)
+  createdBy        String            @map("created_by") @db.Uuid
+  createdAt        DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  company   Company   @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  product   Product   @relation(fields: [productId], references: [productId], onDelete: Restrict)
+  warehouse Warehouse @relation(fields: [warehouseId], references: [warehouseId], onDelete: Restrict)
+  creator   User      @relation("requisition_created_by", fields: [createdBy], references: [userId], onDelete: Restrict)
+
+  @@index([companyId, warehouseId, createdAt(sort: Desc)])
+  @@map("purchase_requisitions")
 }
