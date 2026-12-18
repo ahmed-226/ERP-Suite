@@ -22,7 +22,7 @@ flowchart TD
     subgraph UI["Feature pages — src/pages/"]
         P1["Dashboard"]
         P2["Accounting: accounts, journals, editor/detail, trial balance, ledger, P&L, balance sheet, cash flow, fiscal periods"]
-        P3["Inventory: products, warehouses, stock, movements, operations, reports/valuation, stocktakes"]
+        P3["Inventory: products, warehouses, stock, movements, operations (receipt/issue/transfer/adjust + reservations, returns/quarantine, reorder/requisitions), reports/valuation, stocktakes"]
         P4["Auth: login page"]
         P5["Settings: users & roles"]
     end

@@ -16,6 +16,10 @@ erDiagram
     COMPANY ||--o{ WAREHOUSE : "scopes"
     COMPANY ||--o{ JOURNAL_ENTRY : "scopes"
     COMPANY ||--o{ STOCKTAKE : "scopes"
+    COMPANY ||--o{ INVENTORY_RESERVATION : "scopes"
+    COMPANY ||--o{ INVENTORY_RETURN : "scopes"
+    COMPANY ||--o{ INVENTORY_REORDER_RULE : "scopes"
+    COMPANY ||--o{ PURCHASE_REQUISITION : "scopes"
     COMPANY ||--o{ FISCAL_YEAR : "scopes"
     COMPANY ||--o{ FISCAL_PERIOD : "scopes"
     COMPANY ||--o{ FISCAL_EVENT : "scopes"
@@ -25,6 +29,9 @@ erDiagram
     USER ||--o{ INVENTORY_TRANSACTION : "recorded by"
     USER ||--o{ STOCKTAKE : "creates"
     USER |o--o{ STOCKTAKE : "applies"
+    USER ||--o{ INVENTORY_RESERVATION : "creates"
+    USER ||--o{ INVENTORY_RETURN : "creates"
+    USER ||--o{ PURCHASE_REQUISITION : "creates"
     USER ||--o{ FISCAL_EVENT : "performs"
 
     ACCOUNT |o--o{ ACCOUNT : "parent of"
@@ -42,6 +49,17 @@ erDiagram
     WAREHOUSE ||--o{ STOCKTAKE : "counted in"
     STOCKTAKE ||--|{ STOCKTAKE_LINE : "contains"
     PRODUCT ||--o{ STOCKTAKE_LINE : "counted as"
+
+    PRODUCT ||--o{ INVENTORY_RESERVATION : "reserved as"
+    WAREHOUSE ||--o{ INVENTORY_RESERVATION : "reserved in"
+    PRODUCT ||--o{ INVENTORY_RETURN : "returned as"
+    WAREHOUSE ||--o{ INVENTORY_RETURN : "returned in"
+    INVENTORY_TRANSACTION ||--o{ INVENTORY_RETURN : "original of"
+    INVENTORY_TRANSACTION |o--o| INVENTORY_RETURN : "posted as"
+    PRODUCT ||--o{ INVENTORY_REORDER_RULE : "replenished as"
+    WAREHOUSE ||--o{ INVENTORY_REORDER_RULE : "replenished in"
+    PRODUCT ||--o{ PURCHASE_REQUISITION : "requisitioned as"
+    WAREHOUSE ||--o{ PURCHASE_REQUISITION : "requisitioned in"
 
     FISCAL_YEAR ||--|{ FISCAL_PERIOD : "contains"
     FISCAL_YEAR ||--o{ FISCAL_EVENT : "logged for"
@@ -97,13 +115,14 @@ erDiagram
         string productId FK
         string warehouseId FK
         int quantityOnHand "never negative"
-        int quantityReserved
+        int quantityReserved "subset of onHand"
+        int quantityQuarantined "subset of onHand"
     }
     INVENTORY_TRANSACTION {
         string transactionId PK
         string productId FK
         string warehouseId FK
-        string movementType "GOODS_RECEIPT | SALES_ISSUE | TRANSFER_IN | TRANSFER_OUT | ADJUSTMENT"
+        string movementType "GOODS_RECEIPT | SALES_ISSUE | TRANSFER_IN | TRANSFER_OUT | ADJUSTMENT | CUSTOMER_RETURN | SUPPLIER_RETURN | QUARANTINE | QUARANTINE_RELEASE | DAMAGE_WRITE_OFF"
         int quantity "positive in, negative out"
         decimal unitCost
         string referenceId FK "optional external reference"
@@ -115,7 +134,7 @@ erDiagram
         string entryNumber UK "JE-0001 style counter"
         date entryDate
         string status "DRAFT | POSTED | VOIDED"
-        string referenceType "MANUAL | INVENTORY_RECEIPT | SALES_ISSUE | ADJUSTMENT | REVERSAL | YEAR_END_CLOSE"
+        string referenceType "MANUAL | INVENTORY_RECEIPT | SALES_ISSUE | ADJUSTMENT | REVERSAL | YEAR_END_CLOSE | CUSTOMER_RETURN | SUPPLIER_RETURN | DAMAGE_WRITE_OFF"
         string referenceId FK "movement/reversed entry/fiscal year id as applicable"
         string createdBy FK
         string postedAt
@@ -146,6 +165,54 @@ erDiagram
         int systemQuantity "captured at creation"
         int countedQuantity
         int variance "counted - system"
+    }
+    INVENTORY_RESERVATION {
+        string reservationId PK
+        string companyId FK
+        string productId FK
+        string warehouseId FK
+        int quantity "allocated from available"
+        int fulfilledQuantity "issued against it"
+        string status "ACTIVE | FULFILLED | RELEASED"
+        string referenceId FK "optional external promise"
+        string createdBy FK
+        datetime createdAt
+    }
+    INVENTORY_RETURN {
+        string returnId PK
+        string companyId FK
+        string kind "CUSTOMER | SUPPLIER"
+        string disposition "GOOD | QUARANTINE | null for supplier"
+        string originalTransactionId FK "issue or receipt returned against"
+        string movementId FK UK "the return movement it posted"
+        string journalEntryId FK "GL entry it posted, if any"
+        string productId FK
+        string warehouseId FK
+        int quantity
+        decimal unitCost "copied from the original movement"
+        string createdBy FK
+        datetime createdAt
+    }
+    INVENTORY_REORDER_RULE {
+        string ruleId PK
+        string companyId FK
+        string productId FK
+        string warehouseId FK
+        int reorderPoint "overrides product threshold"
+        int targetQuantity "optional order-up-to level"
+        int leadTimeDays
+    }
+    PURCHASE_REQUISITION {
+        string requisitionId PK
+        string companyId FK
+        string productId FK
+        string warehouseId FK
+        int quantity "ordered"
+        int quantityReceived "booked via receipts against it"
+        string status "OPEN | FULFILLED | CANCELLED"
+        string source "MANUAL | REORDER_SUGGESTION"
+        string createdBy FK
+        datetime createdAt
     }
     FISCAL_YEAR {
         string fiscalYearId PK
@@ -192,7 +259,11 @@ erDiagram
 | `ACCOUNT` | `accounts` state | Chart-of-accounts node; self-referencing tree via `parentAccountId`. | Unique code (`DUPLICATE_CODE`); parent assignment must not create a cycle (`INVALID_PARENT`); `accountType` is fixed once journal lines exist (`ACCOUNT_TYPE_IN_USE`); cannot be deleted while it has children or journal lines (`ACCOUNT_IN_USE`). |
 | `PRODUCT` | `products` state | Item catalog entry (SKU, unit of measure, reorder threshold, running weighted-average cost). | Unique SKU (`DUPLICATE_SKU`); cannot be deleted with stock on hand or movement history (`PRODUCT_IN_USE`); `averageCost` is maintained by receipts and drives issue/adjustment valuation. |
 | `WAREHOUSE` | `warehouses` state | Stock-keeping location. | Unique code; cannot be deleted while holding stock or having movement history (`WAREHOUSE_IN_USE`). |
-| `INVENTORY_STOCK` | `stock` rows | Per-(product, warehouse) quantity bucket. Created lazily on first movement. | `quantityOnHand` can never go negative (DB CHECK mirrored in code). |
+| `INVENTORY_STOCK` | `stock` rows | Per-(product, warehouse) quantity bucket with on-hand / reserved / quarantined pools. Created lazily on first movement. | `quantityOnHand` can never go negative and `quantityReserved + quantityQuarantined ≤ quantityOnHand` (DB CHECKs mirrored in code); available = on-hand − reserved − quarantined. |
+| `INVENTORY_RESERVATION` | `reservations` state | Allocation of available stock to a fulfilment promise. | Aggregate `quantityReserved` is the sum of ACTIVE remainders and moves in the same transaction as every transition (reserve / fulfil via issue / release). |
+| `INVENTORY_RETURN` | `returns` list | Customer or supplier return against one original movement. | `unitCost` is copied server-side from the original movement; cumulative returned quantity can never exceed the original; its own movement and GL entry are linked back (`movementId`, `journalEntryId`). |
+| `INVENTORY_REORDER_RULE` | `reorderRules` state | Per-(product, warehouse) replenishment rule. | One rule per bucket; without a rule the product's `reorderThreshold` is the reorder point and there is no order-up-to target. |
+| `PURCHASE_REQUISITION` | `requisitions` state | Purchase document raised from a reorder suggestion (or manually). | A goods receipt whose `referenceId` points at an OPEN requisition for the same product/warehouse books against it; reaching the ordered quantity fulfils it. |
 | `INVENTORY_TRANSACTION` | `movements` list | Append-only movement ledger. Signed quantity: positive = in, negative = out. | Rows are never updated or deleted — new facts are new rows. |
 | `JOURNAL_ENTRY` | `journals` list | Double-entry document with a draft → posted lifecycle; posted entries are reversed, never rewritten. | ≥ 2 lines with positive amounts; `POSTED` requires Σ debits = Σ credits; posted entries are immutable; voiding one posts a linked `REVERSAL` entry. Posting/editing is blocked in closed fiscal periods. |
 | `JOURNAL_ENTRY_LINE` | entry lines | One debit or credit against an account. | Amount always positive; side is `DEBIT` or `CREDIT`. |
@@ -206,7 +277,7 @@ erDiagram
 
 | From | To | Cardinality | Meaning |
 | --- | --- | --- | --- |
-| `COMPANY` | `USER` / `ROLE` / `ACCOUNT` / `PRODUCT` / `WAREHOUSE` / `JOURNAL_ENTRY` / `STOCKTAKE` / `FISCAL_YEAR` / `FISCAL_PERIOD` / `FISCAL_EVENT` | 1 : N | Tenant scoping — every record belongs to one company. |
+| `COMPANY` | `USER` / `ROLE` / `ACCOUNT` / `PRODUCT` / `WAREHOUSE` / `JOURNAL_ENTRY` / `STOCKTAKE` / `INVENTORY_RESERVATION` / `INVENTORY_RETURN` / `INVENTORY_REORDER_RULE` / `PURCHASE_REQUISITION` / `FISCAL_YEAR` / `FISCAL_PERIOD` / `FISCAL_EVENT` | 1 : N | Tenant scoping — every record belongs to one company. |
 | `USER` | `ROLE` | N : 1 | Each user has exactly one role in v1 (assignable in Settings). |
 | `USER` | `JOURNAL_ENTRY`, `INVENTORY_TRANSACTION`, `STOCKTAKE` | 1 : N | Audit: who created/recorded the record (`createdBy` + display name) and, for stocktakes, who applied it. |
 | `ACCOUNT` | `ACCOUNT` | 0..1 parent : N children | Chart-of-accounts hierarchy. |
@@ -218,6 +289,8 @@ erDiagram
 | `WAREHOUSE` | `STOCKTAKE` | 1 : N | Each stocktake counts one warehouse. |
 | `STOCKTAKE` | `STOCKTAKE_LINE` | 1 : 1..N | A stocktake records one or more counted product lines. |
 | `PRODUCT` | `STOCKTAKE_LINE` | 1 : N | Each line captures the count for one product. |
+| `PRODUCT` / `WAREHOUSE` | `INVENTORY_RESERVATION`, `INVENTORY_RETURN`, `INVENTORY_REORDER_RULE`, `PURCHASE_REQUISITION` | 1 : N each | Each operations record belongs to one product in one warehouse (the stock bucket it affects). |
+| `INVENTORY_TRANSACTION` | `INVENTORY_RETURN` | 1 : N (original) / 0..1 : 1 (posted movement) | A return traces back to the issue/receipt it reverses and links the return movement it posted. |
 | `FISCAL_YEAR` | `FISCAL_PERIOD` | 1 : N | A fiscal year contains ordered periods. |
 | `FISCAL_YEAR` / `FISCAL_PERIOD` | `FISCAL_EVENT` | 1 : N | Close/reopen/year-end actions are recorded in the audit trail. |
 | `USER` | `FISCAL_EVENT` | 1 : N | Audit of who performed fiscal actions. |
@@ -234,7 +307,10 @@ Inventory operations post journal entries against fixed system accounts
 | Sales issue | `5000` Cost of Goods Sold | `1200` Inventory |
 | Adjustment loss | `5100` Operating Expenses | `1200` Inventory |
 | Adjustment gain | `1200` Inventory | `5100` Operating Expenses |
-| Transfer | — (same inventory account) | — |
+| Customer return | `1200` Inventory | `5000` Cost of Goods Sold |
+| Supplier return | `2000` Accounts Payable | `1200` Inventory |
+| Damage write-off | `5100` Operating Expenses | `1200` Inventory |
+| Transfer / reserve / quarantine reclassification | — (same inventory account / no GL) | — |
 
-Zero-value receipts, issues and adjustments post nothing; they are logged in the
-movement ledger only.
+Zero-value receipts, issues, adjustments, returns and write-offs post nothing;
+they are logged in the movement ledger only.

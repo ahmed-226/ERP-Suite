@@ -179,6 +179,10 @@ non-posting:
 | Sales issue | DR `5000` / CR `1200` at valuation cost; zero-value issues post nothing. |
 | Warehouse transfer | No GL entry — both warehouses belong to the same inventory account. |
 | Stock adjustment | Gain/loss against `5100`; zero-value adjustments post nothing. |
+| Customer return | DR `1200` / CR `5000` at the original issue's unit cost (COGS reversal); zero-value returns post nothing. See §10c. |
+| Supplier return | DR `2000` / CR `1200` at the original receipt's unit cost; zero-value returns post nothing. See §10c. |
+| Damage write-off (from quarantine) | DR `5100` / CR `1200` at `averageCost`; zero-value write-offs post nothing. See §10c. |
+| Reserve / release, quarantine / release | No GL entry — bucket reclassification only (`QUARANTINE` / `QUARANTINE_RELEASE` movements carry quantity 0). |
 
 Because every value-changing movement posts, the `1200` Inventory balance
 reconciles to the valuation report total. The integration test asserts this on a
@@ -215,6 +219,55 @@ flowchart TD
 - Only `DRAFT` stocktakes can be applied (`409 STOCKTAKE_NOT_DRAFT` otherwise). Applying posts variances as `ADJUSTMENT` movements and balanced GL entries (write-off: DR `5100` / CR `1200`; gain: DR `1200` / CR `5100`; zero-value variances post no journal), with the stocktake as the adjustment reference — no direct ledger or stock edits.
 - Stocktakes are managed from Inventory → Stocktakes (`GET/POST /inventory/stocktakes`, `POST /inventory/stocktakes/:id/apply`).
 
+## 10c. Inventory operations: reservations, returns/quarantine, reorder
+
+Stock now has three buckets per (product, warehouse): **on hand** (physical),
+**reserved** (allocated to a fulfilment promise) and **quarantined** (held for
+inspection). The freely issuable pool is
+`available = onHand − reserved − quarantined`; this invariant
+(`reserved + quarantined ≤ onHand`) is enforced in `applyStockDeltas()` (API)
+and the mock store, with DB CHECKs as last defence. Plain issues, transfers and
+negative adjustments can only draw on available stock; low-stock checks
+(dashboard, stock list, reorder) also use available.
+
+- **Reservations (P1.6)** — `POST /inventory/reservations` allocates available
+  stock (`ACTIVE`, quantity + optional `referenceId`); the aggregate
+  `quantityReserved` moves in the same transaction. An issue with
+  `reservationId` fulfils from the reserved pool only (never more than the
+  reservation's remaining quantity, `422 RESERVATION_EXCEEDED` / `409
+  RESERVATION_NOT_ACTIVE` / `422 RESERVATION_MISMATCH`) and advances
+  `fulfilledQuantity` to `FULFILLED` when complete. `…/:id/release` returns the
+  unfulfilled remainder to available (`RELEASED`). Managed from Inventory →
+  Operations → Reservations; stock screens show on-hand/reserved/quarantined/
+  available.
+- **Returns (P1.7)** — `POST /inventory/returns` records a return against one
+  original movement (`CUSTOMER` → a `SALES_ISSUE`, `SUPPLIER` → a
+  `GOODS_RECEIPT`; `422 RETURN_ORIGIN_MISMATCH` otherwise). The unit cost is
+  copied server-side from the original movement and the total returned can
+  never exceed it (`422 RETURN_QUANTITY_EXCEEDED`), so a return is traceable to
+  its origin via `originalTransactionId`, its own `CUSTOMER_RETURN` /
+  `SUPPLIER_RETURN` movement, and its journal entry. Customer returns carry a
+  disposition: `GOOD` (back to available) or `QUARANTINE` (into the quarantine
+  bucket). GL per §10's table.
+- **Quarantine** — `POST /inventory/quarantine` moves available → quarantined,
+  `…/quarantine/release` returns it to available, and
+  `…/quarantine/write-off` removes it from on-hand against `5100` (damage).
+  Reclassification movements are logged with signed quantity 0; write-offs are
+  negative `DAMAGE_WRITE_OFF` movements.
+- **Reorder (P1.8)** — per-(product, warehouse) rules
+  (`PUT/GET /inventory/reorder-rules`: reorder point, optional order-up-to
+  target, lead time) override the product's `reorderThreshold`.
+  `GET /inventory/reorder-suggestions` lists buckets whose available quantity
+  is at/below their reorder point, suggesting a top-up to the rule target or,
+  without one, the shortfall plus lead-time demand at the last-30-days issue
+  rate, with an estimated cost at `averageCost`. A suggestion (or a manual
+  entry) becomes a purchase document via `POST /inventory/purchase-requisitions`
+  (`OPEN`, source `MANUAL` | `REORDER_SUGGESTION`; `…/:id/cancel` cancels an open
+  one). A goods receipt whose `referenceId` points at an open requisition for
+  the same product/warehouse books against it and fulfils it when the ordered
+  quantity is reached. All of the above are in Inventory → Operations
+  (Reservations / Returns / Quarantine / Reorder tabs) in both data sources.
+
 ## 11. Assigning a role (Settings)
 
 ```mermaid
@@ -242,7 +295,7 @@ flowchart TD
 - **Inventory valuation** — per-(product, warehouse) on-hand value at running `averageCost`, reconciled to the posted `1200` Inventory account balance (`difference`).
 - **Inventory movement summary** — movement counts and in/out/value totals by month and movement type for a selected date range.
 - **Inventory aging / slow-moving** — on-hand stock with last movement time and days since last movement as of a reference date.
-- **Dashboard** — counts (accounts, products, journals, stock units), draft/posted split, low-stock items (`quantityOnHand ≤ reorderThreshold`) and the five most recent journals.
+- **Dashboard** — counts (accounts, products, journals, stock units), draft/posted split, low-stock items (`quantityAvailable ≤ reorderThreshold`) and the five most recent journals.
 
 ## Invariants enforced by the mock store (summary)
 
@@ -251,7 +304,7 @@ flowchart TD
 | 1 | Journal needs ≥ 2 lines with positive amounts | `INVALID_ENTRY` |
 | 2 | Posting requires Σ debits = Σ credits | `UNBALANCED_ENTRY` |
 | 3 | Posted entries are immutable; only drafts are editable/postable | `ENTRY_NOT_EDITABLE` / `ENTRY_NOT_POSTABLE` |
-| 4 | Stock never goes negative (issue, transfer, adjustment) | `INSUFFICIENT_STOCK` |
+| 4 | Available stock never goes negative: `onHand − reserved − quarantined ≥ 0` for issues, transfers, adjustments, reservations, returns (§10c) | `INSUFFICIENT_STOCK` |
 | 5 | Movement ledger and posted entries are append-only | — (no edit/delete paths exist) |
 | 6 | Account codes, SKUs and warehouse codes are unique | `DUPLICATE_CODE` / `DUPLICATE_SKU` |
 | 7 | Referential guards: accounts with children/lines, products with stock/history, warehouses with stock/history cannot be deleted | `ACCOUNT_IN_USE` / `PRODUCT_IN_USE` / `WAREHOUSE_IN_USE` |
